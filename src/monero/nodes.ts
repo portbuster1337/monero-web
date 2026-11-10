@@ -170,7 +170,7 @@ export async function findHealthyNodes(router: NetRouter, candidates: string[], 
  * nodes (each reached over its own Tor circuit). A node that feeds the wallet
  * a fake chain (e.g. to fake an incoming payment) fails this check.
  */
-export async function verifyChain(router: NetRouter, primary: ProbeResult, witnesses: ProbeResult[]): Promise<VerifyResult> {
+export async function verifyChain(router: NetRouter, primary: ProbeResult, witnesses: ProbeResult[], atHeight?: number): Promise<VerifyResult> {
   const now = Date.now();
   if (!primary.info) {
     return { ok: false, height: 0, agree: [], disagree: [], unreachable: [], behindBy: 0, reason: 'node did not respond', checkedAt: now };
@@ -181,7 +181,9 @@ export async function verifyChain(router: NetRouter, primary: ProbeResult, witne
   }
   const best = Math.max(primary.info.height, ...live.map((w) => w.info!.height));
   const behindBy = best - primary.info.height;
-  const height = Math.max(1, Math.min(primary.info.height, ...live.map((w) => w.info!.height)) - 2);
+  const lowestTip = Math.min(primary.info.height, ...live.map((w) => w.info!.height));
+  // compare a couple of blocks below the lowest tip (or a specific block, if it exists everywhere)
+  const height = atHeight !== undefined && atHeight < lowestTip ? Math.max(1, atHeight) : Math.max(1, lowestTip - 2);
   const [primaryHash, ...hashes] = await Promise.all([
     new DaemonClient(router, primary.url).getBlockHash(height).catch(() => undefined),
     ...live.map((w) => new DaemonClient(router, w.url).getBlockHash(height).catch(() => undefined)),

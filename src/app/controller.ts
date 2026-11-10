@@ -4,7 +4,7 @@
 import { NetRouter, PolicyError, type ActivityEntry } from '../net/router.ts';
 import { parseNodeUrl, shortHost, type NodeKind } from '../net/addr.ts';
 import type { TorStatus } from '../net/tor.ts';
-import { NETWORKS, estimateHeightAt, type Network } from '../monero/networks.ts';
+import { NETWORKS, BLOCK_TIME_S, estimateHeightAt, type Network } from '../monero/networks.ts';
 import { builtinNodes, fetchNodeList, findHealthyNodes, probeNode, rankNodes, verifyChain, type ProbeResult, type VerifyResult } from '../monero/nodes.ts';
 import { DaemonClient, type FeeEstimate } from '../monero/daemon.ts';
 import { checkFee, type FeeCheck } from '../monero/fees.ts';
@@ -67,6 +67,7 @@ export interface AppState {
 }
 
 const SYNC_BASE_MS = 60_000;
+const SAVE_EVERY_MS = 5 * 60_000;
 const VERIFY_EVERY_MS = 15 * 60_000;
 const NODE_LIST_TTL_MS = 6 * 3600_000;
 
@@ -102,6 +103,8 @@ export class Controller {
   #paused = false;
   #failures = 0;
   #lastVerify = 0;
+  #verifiedUpTo = 0;
+  #lastSave = 0;
   #pendingCreate: { wallet: Wallet; name: string; network: Network; password: string } | null = null;
 
   constructor() {
@@ -173,7 +176,7 @@ export class Controller {
     const p = this.#pendingCreate;
     if (!p) throw new Error('Nothing to finish');
     this.#pendingCreate = null;
-    await this.#storeAndEnter(p.wallet, p.name, p.network, p.password);
+    await this.#storeAndEnter(p.wallet, p.name, p.network, p.password, 'created');
   }
 
   async cancelCreate(): Promise<void> {
@@ -189,14 +192,14 @@ export class Controller {
     else if (opts.date) restoreHeight = estimateHeightAt(opts.network, new Date(`${opts.date}T00:00:00Z`), 14);
     const worker = this.#ensureWorker();
     const wallet = await Wallet.create(worker, { network: opts.network, password: opts.password, seed: words.join(' '), restoreHeight });
-    await this.#storeAndEnter(wallet, opts.name.trim() || 'Restored wallet', opts.network, opts.password);
+    await this.#storeAndEnter(wallet, opts.name.trim() || 'Restored wallet', opts.network, opts.password, 'restored');
   }
 
-  async #storeAndEnter(wallet: Wallet, name: string, network: Network, password: string): Promise<void> {
+  async #storeAndEnter(wallet: Wallet, name: string, network: Network, password: string, origin: 'created' | 'restored'): Promise<void> {
     const data = await wallet.getData();
     const primaryAddress = await wallet.getPrimaryAddress();
     const id = crypto.randomUUID();
-    const key = await Vault.create({ id, name, network }, password, { ...data, primaryAddress });
+    const key = await Vault.create({ id, name, network, origin }, password, { ...data, primaryAddress });
     const wallets = await Vault.list();
     const meta = wallets.find((w) => w.id === id)!;
     this.store.set({ wallets });
@@ -284,6 +287,12 @@ export class Controller {
     if (!w || !this.#key || !meta) return;
     const data = await w.getData();
     await Vault.save(meta.id, this.#key, { ...data, primaryAddress: this.state.address ?? '' });
+    this.#lastSave = Date.now();
+  }
+
+  /** Persist soon, e.g. when the tab is hidden (best effort). */
+  saveSoon(): void {
+    if (this.wallet && !this.#syncing && Date.now() - this.#lastSave > 30_000) void this.#save().catch(() => {});
   }
 
   // ---------------------------------------------------------- connection --
@@ -333,8 +342,9 @@ export class Controller {
       let customAddr = null;
       if (custom) {
         customAddr = parseNodeUrl(custom.url, NETWORKS[network].defaultRpcPort);
-        if (customAddr.kind === 'local' || customAddr.kind === 'lan') this.router.configure({ localNodes: [customAddr.url] });
       }
+      // only the node the user chose may be reached directly
+      this.router.configure({ localNodes: customAddr && (customAddr.kind === 'local' || customAddr.kind === 'lan') ? [customAddr.url] : [] });
       const ownNode = !!customAddr && (customAddr.kind === 'local' || customAddr.kind === 'lan');
       let torOk = true;
       try {
@@ -359,6 +369,10 @@ export class Controller {
           witnesses = await findHealthyNodes(this.router, cands, network, 2, 3);
           if (stale()) return;
           if (witnesses.length) verify = await verifyChain(this.router, p, witnesses);
+          // a remote node that contradicts the network is never used; your own node gets a warning
+          if (verify && !ownNode && verify.disagree.length > verify.agree.length) {
+            throw new PolicyError(`${shortHost(customAddr)} ${verify.reason}. Refusing to use it — choose another node.`);
+          }
         }
       } else {
         const cands = await this.#candidateNodes(network);
@@ -391,6 +405,19 @@ export class Controller {
 
       await wallet.setDaemon(primary.url, { username: custom?.username, password: custom?.password, trusted: ownNode && !!custom?.trusted });
       if (stale()) return;
+      if ((await wallet.getHeight()) <= 1) {
+        // First sync. A wallet created here has no history before its creation
+        // time: start scanning at the block from then (with a margin) instead
+        // of the clock-based guess. Never start above the real chain either.
+        const chainHeight = Math.min(primary.info!.height, ...witnesses.map((w) => w.info?.height ?? Infinity));
+        const current = await wallet.getRestoreHeight();
+        let target = Math.min(current, chainHeight - 10);
+        if (meta.origin === 'created') {
+          const blocksSince = Math.ceil((Date.now() - meta.createdAt) / 1000 / BLOCK_TIME_S);
+          target = Math.max(0, chainHeight - blocksSince - 60);
+        }
+        if (target !== current) await wallet.setRestoreHeight(target);
+      }
       this.#primary = primary;
       this.#witnesses = witnesses;
       this.#lastVerify = Date.now();
@@ -430,13 +457,16 @@ export class Controller {
     const run = (async () => {
       this.store.set({ sync: { ...this.state.sync, state: 'syncing', error: undefined } });
       try {
-        await wallet.sync();
+        const result = await wallet.sync();
         if (this.wallet !== wallet) return;
         this.#failures = 0;
         await this.#refreshViews(true);
-        await this.#save();
+        // persist when money moved, or periodically while new blocks arrive
+        if (result.receivedMoney || (result.blocksFetched > 0 && Date.now() - this.#lastSave > SAVE_EVERY_MS)) await this.#save();
         const height = await wallet.getHeight();
-        this.store.set({ sync: { state: 'synced', height, target: height, percent: 100, lastAt: Date.now() } });        if (Date.now() - this.#lastVerify > VERIFY_EVERY_MS) await this.#reverify();
+        this.store.set({ sync: { state: 'synced', height, target: height, percent: 100, lastAt: Date.now() } });
+        if (result.receivedMoney) await this.#verifyIncoming();
+        else if (Date.now() - this.#lastVerify > VERIFY_EVERY_MS) await this.#reverify();
       } catch (e) {
         if (this.wallet !== wallet) return;
         this.#failures++;
@@ -459,15 +489,30 @@ export class Controller {
     }
   }
 
-  async #reverify(): Promise<void> {
+  async #reverify(atHeight?: number): Promise<VerifyResult | null> {
     const primary = this.#primary;
-    if (!primary || !this.#witnesses.length) return;
+    if (!primary || !this.#witnesses.length) return null;
     const fresh = await probeNode(this.router, primary.url, this.state.meta!.network);
     const wit = await Promise.all(this.#witnesses.map((w) => probeNode(this.router, w.url, this.state.meta!.network)));
-    const v = await verifyChain(this.router, fresh, wit);
+    const v = await verifyChain(this.router, fresh, wit, atHeight);
     this.#lastVerify = Date.now();
     this.#setConn({ verify: v, message: v.ok ? 'Connected and verified' : `Warning: ${v.reason}` });
     if (!v.ok && v.disagree.length && !this.state.conn.node?.custom) void this.connect();
+    return v;
+  }
+
+  /**
+   * New money arrived: check the block that contains it against independent
+   * nodes right away, so a node inventing a payment is caught immediately.
+   */
+  async #verifyIncoming(): Promise<void> {
+    const heights = this.state.txs.filter((t) => t.direction === 'in' && t.height !== undefined && t.height > this.#verifiedUpTo).map((t) => t.height!);
+    const target = heights.length ? Math.max(...heights) : undefined;
+    const v = await this.#reverify(target);
+    if (v?.ok && target !== undefined && v.height >= target) this.#verifiedUpTo = target;
+    if (v && !v.ok && v.disagree.length) {
+      this.store.set({ sync: { ...this.state.sync, error: 'A recent payment could not be confirmed by independent nodes' } });
+    }
   }
 
   /** Run fn with background sync stopped (wallet2 can't do two network calls at once). */
@@ -527,7 +572,7 @@ export class Controller {
     if (ownNode && !this.settings.broadcastOverTor) return primary;
     // Broadcast through a different node than the one that saw our decoy
     // requests, over a fresh circuit, so the two can't be linked.
-    return onion ?? others[0] ?? (ownNode ? primary : primary);
+    return onion ?? others[0] ?? primary;
   }
 
   async prepareSend(address: string, amountInput: string, priority = 0): Promise<SendReview> {

@@ -23,8 +23,8 @@ const CHROME = process.env.CHROME || '/tmp/opencode/chrome-headless-shell-linux6
 const PROFILE = args.profile || '/tmp/opencode/e2e-profile';
 
 fs.mkdirSync(OUT, { recursive: true });
-const wallets = JSON.parse(fs.readFileSync('.test-wallets/stagenet.json', 'utf8'));
-const me = wallets[WALLET];
+const wallets = fs.existsSync(".test-wallets/stagenet.json") ? JSON.parse(fs.readFileSync(".test-wallets/stagenet.json", "utf8")) : {};
+const me = wallets[WALLET] ?? {};
 const t0 = Date.now();
 const log = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
 let shot = 0;
@@ -106,7 +106,19 @@ try {
   log('phase:', s.phase);
   await screenshot(page, `start-${s.phase}`);
 
-  if (s.phase === 'welcome') {
+  if (s.phase === 'welcome' && args.create) {
+    await clickText('Create a new wallet');
+    await page.waitForSelector('input[type="password"]');
+    if (args.create === 'stagenet') await clickText('Stagenet (test)');
+    const pws = await page.$$('input[type="password"]');
+    await pws[0].type(PASSWORD);
+    await pws[1].type(PASSWORD);
+    await clickText('Create wallet');
+    await page.waitForSelector('[data-testid="seed"]', { timeout: 120_000 });
+    log('seed words shown:', await page.$$eval('[data-testid="seed"] li', (els) => els.length));
+    await clickText('I have written down my seed', 'label');
+    await clickText('Open wallet');
+  } else if (s.phase === 'welcome') {
     await clickText('Restore from seed');
     await page.waitForSelector('textarea');
     await fill('form input:not([type])', `Wallet ${WALLET}`);
@@ -193,6 +205,8 @@ try {
 
   s = await state();
   log('final state:', JSON.stringify(s));
+  const broadcasts = await page.evaluate(() => window.__xtw.activity.filter((a) => /send_?raw_?transaction/.test(a.path)).map((a) => `${a.via} -> ${a.host} ${a.path} ${a.status ?? a.error}`));
+  log('broadcast requests:', JSON.stringify(broadcasts));
   log('HTTP origins contacted by the browser:', JSON.stringify(Object.fromEntries(httpOrigins)));
   log('WebSocket endpoints opened:', JSON.stringify([...wsTargets]));
   log(external.length ? `EXTERNAL REQUESTS: ${external.length} ${external.slice(0, 5).join(' ')}` : 'No request left the browser except to the companion (Tor bridge).');

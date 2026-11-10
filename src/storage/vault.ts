@@ -11,6 +11,8 @@ export interface VaultMeta {
   network: Network;
   createdAt: number;
   updatedAt: number;
+  /** "created": made in this browser, so it has no history before createdAt */
+  origin?: 'created' | 'restored';
 }
 
 interface VaultRecord extends VaultMeta {
@@ -110,7 +112,7 @@ export async function unseal(key: CryptoKey, iv: Uint8Array, data: Uint8Array, a
 export class Vault {
   static async list(): Promise<VaultMeta[]> {
     const all = await tx<VaultRecord[]>('readonly', (s) => s.getAll() as IDBRequest<VaultRecord[]>);
-    return all.map(({ id, name, network, createdAt, updatedAt }) => ({ id, name, network, createdAt, updatedAt })).sort((a, b) => a.createdAt - b.createdAt);
+    return all.map(({ id, name, network, createdAt, updatedAt, origin }) => ({ id, name, network, createdAt, updatedAt, origin })).sort((a, b) => a.createdAt - b.createdAt);
   }
 
   /** Create a new vault entry; returns the in-memory key used for later saves. */
@@ -129,8 +131,8 @@ export class Vault {
     if (!rec) throw new Error('Wallet not found');
     const key = await deriveKey(password, rec.kdf.salt, rec.kdf.iterations);
     const payload = await unseal(key, rec.iv, rec.data, rec.id);
-    const { name, network, createdAt, updatedAt } = rec;
-    return { key, payload, meta: { id, name, network, createdAt, updatedAt } };
+    const { name, network, createdAt, updatedAt, origin } = rec;
+    return { key, payload, meta: { id, name, network, createdAt, updatedAt, origin } };
   }
 
   /** Re-encrypt and store updated wallet data with the session key. */

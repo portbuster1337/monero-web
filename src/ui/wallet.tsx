@@ -112,14 +112,15 @@ function Receive(props: { c: Controller; onClose: () => void }) {
   );
 }
 
-const PRIORITIES: [number, string][] = [[1, 'Low'], [2, 'Normal'], [3, 'High']];
+// 0 = wallet2's automatic priority (cheapest fee that confirms promptly), 3 = elevated
+const PRIORITIES: [number, string][] = [[0, 'Standard'], [3, 'Fast']];
 
 function Send(props: { c: Controller; onClose: () => void }) {
   const s = useStore(props.c.store);
   const [address, setAddress] = useState('');
   const [amount, setAmount] = useState('');
   const [max, setMax] = useState(false);
-  const [priority, setPriority] = useState(2);
+  const [priority, setPriority] = useState(0);
   const [review, setReview] = useState<SendReview | null>(null);
   const [done, setDone] = useState<{ hashes: string[]; seenBy: number } | null>(null);
   const prepare = useAction(async () => {
@@ -182,7 +183,7 @@ function Send(props: { c: Controller; onClose: () => void }) {
             <button type="button" class={`btn btn-secondary ${max ? 'active' : ''}`} onClick={() => setMax(!max)}>Max</button>
           </div>
         </Field>
-        <Field label="Priority">
+        <Field label="Speed" hint={priority === 0 ? 'Standard usually confirms within minutes.' : 'Higher fee, for when the network is busy.'}>
           <div class="segmented">
             {PRIORITIES.map(([p, label]) => (
               <button type="button" class={priority === p ? 'active' : ''} onClick={() => setPriority(p)}>{label}</button>

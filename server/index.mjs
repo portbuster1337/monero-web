@@ -65,8 +65,9 @@ function parseArgs(argv) {
   --socks <host:port>    local Tor SOCKS5 proxy for "System Tor" mode (default: auto-detect 9050/9150)
   --no-socks             disable the System Tor mode
   --public               relay-only mode for hosting a public Tor bridge: disables the
-                         SOCKS and local-node proxies and accepts cross-origin bridge clients
-  --allow-origin <url>   extra web origin allowed to use the bridge (repeatable, or "*")
+                         SOCKS and local-node proxies and accepts bridge clients from any
+                         web origin (restrict with --allow-origin)
+  --allow-origin <url>   web origin allowed to use the bridge (repeatable, or "*")
   --allow-host <host>    extra Host header value accepted (e.g. a LAN name you serve on)
   --connect-src <src>    extra CSP connect-src source (e.g. wss://bridge.example)
   --no-relay-check       do not restrict the bridge to known Tor relays (testing only)`);
@@ -114,6 +115,9 @@ function sameOrigin(req) {
 function originAllowedForBridge(req) {
   const origin = req.headers.origin;
   if (opts.allowOrigins.includes('*')) return true;
+  // A public bridge serves any page unless restricted with --allow-origin;
+  // a local one only its own page, so random websites can't use it.
+  if (opts.public && !opts.allowOrigins.length) return true;
   if (!origin) return opts.public; // non-browser clients
   if (sameOrigin(req)) return true;
   return opts.allowOrigins.includes(origin);
@@ -176,7 +180,8 @@ function serveStatic(req, res) {
     return send(res, req, 400, 'bad request');
   }
   let file = path.normalize(path.join(opts.dist, urlPath));
-  if (!file.startsWith(opts.dist)) return send(res, req, 403, 'forbidden');
+  const rel = path.relative(opts.dist, file);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return send(res, req, 403, 'forbidden');
   if (urlPath.endsWith('/')) file = path.join(file, 'index.html');
   if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
     if (path.extname(urlPath)) return send(res, req, 404, 'not found');

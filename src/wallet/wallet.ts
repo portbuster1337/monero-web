@@ -100,9 +100,12 @@ export class Wallet {
     };
     if (opts.seed) config.seed = opts.seed.trim().toLowerCase().split(/\s+/).join(' ');
     else config.language = opts.language ?? 'English';
-    if (opts.restoreHeight !== undefined) config.restoreHeight = opts.restoreHeight;
+    if (opts.restoreHeight !== undefined && opts.seed) config.restoreHeight = opts.restoreHeight;
     await worker.invoke(id, 'createWalletFull', [config]);
-    return new Wallet(worker, id, opts.network);
+    const wallet = new Wallet(worker, id, opts.network);
+    // monero-ts won't take a restore height for random wallets; set it afterwards
+    if (opts.restoreHeight !== undefined && !opts.seed) await wallet.setRestoreHeight(opts.restoreHeight);
+    return wallet;
   }
 
   static async open(worker: WalletWorker, opts: { network: Network; password: string; keys: Uint8Array; cache: Uint8Array }): Promise<Wallet> {
@@ -134,6 +137,10 @@ export class Wallet {
 
   getRestoreHeight(): Promise<number> {
     return this.#call('getRestoreHeight');
+  }
+
+  setRestoreHeight(height: number): Promise<void> {
+    return this.#call('setRestoreHeight', [Math.max(0, Math.floor(height))]);
   }
 
   async setDaemon(url: string | null, opts: { username?: string; password?: string; trusted?: boolean } = {}): Promise<void> {

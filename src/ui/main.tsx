@@ -41,9 +41,11 @@ const controller = new Controller();
 render(<App c={controller} />, document.getElementById('app')!);
 void controller.boot();
 
-// Lock when the page is hidden for a long time.
+// Save when hidden; lock when the page has been hidden for a long time.
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) hiddenAt = Date.now();
-  else if (hiddenAt && Date.now() - hiddenAt > 30 * 60_000 && controller.state.phase === 'wallet') void controller.lock();
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    controller.saveSoon();
+  } else if (hiddenAt && Date.now() - hiddenAt > 30 * 60_000 && controller.state.phase === 'wallet') void controller.lock();
 });

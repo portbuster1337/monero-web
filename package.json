@@ -15,7 +15,8 @@
     "@types/ws": "^8.18.2",
     "puppeteer-core": "^24.43.1",
     "typescript": "^5.9.3",
-    "vite": "^7.3.8"
+    "vite": "^7.3.8",
+    "@types/node": "^20.6.0"
   },
   "description": "Privacy-focused Monero web wallet that only talks to the network over Tor",
   "license": "MIT",
@@ -26,5 +27,8 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "test": "node --test \"test/unit/*.test.ts\"",
     "postinstall": "node scripts/copy-assets.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

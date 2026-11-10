@@ -150,18 +150,40 @@ test/e2e/          headless Chrome end-to-end test against the companion
 ## Tests
 
 ```bash
-npm test                       # unit tests
+npm test                       # unit tests (policy, addresses, fees, verification, bridge allowlist, vault crypto)
 npm run typecheck
-node test/integration/stagenet-wallet.ts A [B 0.01]   # sync (and send) on stagenet over Tor
-node test/e2e/browser.mjs --wallet B --send-to A --amount 0.01   # full UI flow in headless Chrome
+# real wallet2 + Tor + stagenet from Node (RELAY=direct: Arti dials relays itself)
+RELAY=direct node test/integration/stagenet-wallet.ts A [B 0.01]
+# full UI flows in headless Chrome against the companion (npm start)
+node test/e2e/browser.mjs --wallet B --send-to A --amount 0.01        # restore/unlock, sync, send
+node test/e2e/browser.mjs --wallet B --node http://192.168.1.10:38081  # use your own (LAN) node
+node test/e2e/browser.mjs --create mainnet --receive --profile /tmp/p  # new mainnet wallet
 ```
 
 The integration/E2E tests read test seeds from `.test-wallets/stagenet.json`
-(`{"A": {"seed", "address", "restoreHeight"}, "B": …}`) and expect the
-companion running on `127.0.0.1:8787`.
+(`{"A": {"seed", "address", "restoreHeight"}, "B": …}`).
+
+Attack simulations (`test/manual/`):
+
+- `malicious-node.mjs --lie-chain` – a node that serves a different chain
+  (e.g. to fake a payment). Expose it as an onion service and run
+  `malicious-e2e.mjs <onion> chain`: the wallet refuses to use it.
+- `malicious-node.mjs --inflate-fee 100` – a node that inflates its fee
+  estimate. `malicious-e2e.mjs <onion> fee`: the review screen flags the fee
+  and the Send button is disabled.
+- `relay-check.mjs <relay>` – start Tor through a given relay (bridge URL,
+  tor-js gateway, or `system`) and reach an onion node.
+- `fake-lan-node.mjs` – a stand-in for a node on your LAN.
 
 ## Notes
 
+- Verified on stagenet (all broadcast over Tor; confirmed on-chain):
+  `3e7300b5…` A→B from Node (wallet2 + in-page Tor stack),
+  `e6ad773a…` B→A from the browser UI via automatic onion nodes,
+  `9d00f7bb…` B→A from the browser UI while syncing from an own LAN node
+  (broadcast still went over Tor via an onion node), `7473465d…` B→A on the
+  final build. A malicious node serving a fake chain was refused, and one
+  inflating fees ×100 had the send blocked.
 - The first sync of a **stagenet** wallet downloads ~1.7M block hashes from the
   last stagenet checkpoint (wallet2 behavior), which takes several minutes over
   Tor; mainnet has recent checkpoints and syncs new wallets quickly.

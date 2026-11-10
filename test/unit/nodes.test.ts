@@ -81,3 +81,26 @@ test('verifyChain: a stale node is rejected; unreachable witnesses do not count'
   assert.equal(lonely.ok, false);
   assert.deepEqual(lonely.unreachable, [a]);
 });
+
+test('verifyChain: can check the exact block of an incoming payment', async () => {
+  const [p, a] = [onion('p'), onion('a')];
+  const asked: number[] = [];
+  const r = {
+    async request(req: { url: string; body?: string }) {
+      const { params } = JSON.parse(String(req.body));
+      asked.push(params.height);
+      // the node invented a block at height 90 (where the "payment" is); later blocks agree
+      const fake = new URL(req.url).origin === p && params.height === 90;
+      const body = JSON.stringify({ result: { block_header: { hash: fake ? H('f') : H('1'), height: params.height } } });
+      return { status: 200, statusText: 'OK', headers: {}, body: new TextEncoder().encode(body), via: 'tor' };
+    },
+  } as unknown as NetRouter;
+  const atTip = await verifyChain(r, probe(p, 100), [probe(a, 100)]);
+  assert.equal(atTip.ok, true);
+  const atPayment = await verifyChain(r, probe(p, 100), [probe(a, 100)], 90);
+  assert.equal(atPayment.height, 90);
+  assert.equal(atPayment.ok, false, 'fake payment block detected');
+  assert.ok(asked.includes(90));
+  const tooHigh = await verifyChain(r, probe(p, 100), [probe(a, 100)], 500);
+  assert.equal(tooHigh.height, 98, 'falls back to near the tip when the block is not everywhere yet');
+});
