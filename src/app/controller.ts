@@ -1,0 +1,599 @@
+// Application controller: wires Tor, node discovery/verification, the wallet
+// worker, encrypted storage and the UI state together.
+
+import { NetRouter, PolicyError, type ActivityEntry } from '../net/router.ts';
+import { parseNodeUrl, shortHost, type NodeKind } from '../net/addr.ts';
+import type { TorStatus } from '../net/tor.ts';
+import { NETWORKS, estimateHeightAt, type Network } from '../monero/networks.ts';
+import { builtinNodes, fetchNodeList, findHealthyNodes, probeNode, rankNodes, verifyChain, type ProbeResult, type VerifyResult } from '../monero/nodes.ts';
+import { DaemonClient, type FeeEstimate } from '../monero/daemon.ts';
+import { checkFee, type FeeCheck } from '../monero/fees.ts';
+import { parseXmr } from '../monero/units.ts';
+import { WalletWorker } from '../wallet/walletWorker.ts';
+import { Wallet, type TxView, type PreparedTx, type SubaddressView } from '../wallet/wallet.ts';
+import { Vault, type VaultMeta } from '../storage/vault.ts';
+import { loadSettings, saveSettings, defaultRelay, type Settings, type CustomNode } from './settings.ts';
+import { Store } from './store.ts';
+
+export interface CompanionInfo {
+  version: string;
+  bridge: boolean;
+  systemTor: boolean;
+  localNodes: boolean;
+}
+
+export interface ConnState {
+  status: 'idle' | 'connecting' | 'connected' | 'error';
+  message: string;
+  node?: { url: string; kind: NodeKind; height: number; latencyMs: number; custom: boolean };
+  verify?: VerifyResult;
+  witnesses: string[];
+  listSource?: string;
+}
+
+export interface SyncState {
+  state: 'idle' | 'syncing' | 'synced' | 'error';
+  height: number;
+  target: number;
+  percent: number;
+  error?: string;
+  lastAt?: number;
+}
+
+export interface SendReview {
+  address: string;
+  txs: PreparedTx[];
+  amount: bigint;
+  fee: bigint;
+  feeCheck: FeeCheck;
+  broadcastVia: string;
+}
+
+export interface AppState {
+  phase: 'boot' | 'welcome' | 'create' | 'restore' | 'unlock' | 'wallet';
+  wallets: VaultMeta[];
+  companion: CompanionInfo | null;
+  secureContext: boolean;
+  tor: TorStatus;
+  conn: ConnState;
+  sync: SyncState;
+  meta?: VaultMeta;
+  address?: string;
+  receive?: SubaddressView;
+  balance: bigint;
+  unlocked: bigint;
+  txs: TxView[];
+  bootError?: string;
+}
+
+const SYNC_BASE_MS = 60_000;
+const VERIFY_EVERY_MS = 15 * 60_000;
+const NODE_LIST_TTL_MS = 6 * 3600_000;
+
+function msg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+async function detectCompanion(): Promise<CompanionInfo | null> {
+  try {
+    const res = await fetch('./api/info', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (j.app !== 'xmr-tor-wallet') return null;
+    return { version: j.version, bridge: !!j.bridge, systemTor: !!j.systemTor, localNodes: !!j.localNodes };
+  } catch {
+    return null;
+  }
+}
+
+export class Controller {
+  readonly store: Store<AppState>;
+  settings: Settings;
+  readonly router: NetRouter;
+  #worker: WalletWorker | null = null;
+  wallet: Wallet | null = null;
+  #key: CryptoKey | null = null;
+  #primary: ProbeResult | null = null;
+  #witnesses: ProbeResult[] = [];
+  #connectSeq = 0;
+  #retryTimer: ReturnType<typeof setTimeout> | null = null;
+  #syncTimer: ReturnType<typeof setTimeout> | null = null;
+  #syncing: Promise<void> | null = null;
+  #paused = false;
+  #failures = 0;
+  #lastVerify = 0;
+  #pendingCreate: { wallet: Wallet; name: string; network: Network; password: string } | null = null;
+
+  constructor() {
+    this.settings = loadSettings();
+    this.router = new NetRouter({ torMode: this.settings.torMode, relay: this.settings.relay, companion: null, localNodes: [] });
+    this.store = new Store<AppState>({
+      phase: 'boot',
+      wallets: [],
+      companion: null,
+      secureContext: typeof window !== 'undefined' ? window.isSecureContext : true,
+      tor: this.router.torStatus,
+      conn: { status: 'idle', message: '', witnesses: [] },
+      sync: { state: 'idle', height: 0, target: 0, percent: 0 },
+      balance: 0n,
+      unlocked: 0n,
+      txs: [],
+    });
+    this.router.onTorStatus((tor) => this.store.set({ tor }));
+  }
+
+  get state(): AppState {
+    return this.store.get();
+  }
+
+  get activity(): ActivityEntry[] {
+    return this.router.activity;
+  }
+
+  // ------------------------------------------------------------ startup --
+
+  async boot(): Promise<void> {
+    if (!this.state.secureContext || !crypto?.subtle) {
+      this.store.set({ phase: 'welcome', bootError: 'This page must be opened from a secure context (https://, http://localhost or a .onion address) so wallet data can be encrypted.' });
+      return;
+    }
+    const companion = await detectCompanion();
+    if (companion && !this.settings.relay) this.settings.relay = defaultRelay();
+    if (this.settings.torMode === 'system' && !companion?.systemTor) this.settings.torMode = 'builtin';
+    saveSettings(this.settings);
+    this.router.configure({ relay: this.settings.relay, torMode: this.settings.torMode, companion: companion ? '' : null });
+    const wallets = await Vault.list();
+    this.store.set({ companion, wallets, phase: wallets.length ? 'unlock' : 'welcome', tor: this.router.torStatus });
+    // Warm up: load the wallet engine and connect to Tor while the user types.
+    this.#ensureWorker();
+    if (this.settings.relay) this.router.startTor().catch(() => {});
+  }
+
+  #ensureWorker(): WalletWorker {
+    if (!this.#worker) this.#worker = new WalletWorker(this.router, './wallet.worker.js');
+    return this.#worker;
+  }
+
+  go(phase: AppState['phase']): void {
+    this.store.set({ phase });
+  }
+
+  // ------------------------------------------------- create/restore/unlock --
+
+  async createWallet(name: string, network: Network, password: string): Promise<string> {
+    const worker = this.#ensureWorker();
+    // a new wallet has no history: start scanning just before "now"
+    const restoreHeight = estimateHeightAt(network, new Date(), 1);
+    const wallet = await Wallet.create(worker, { network, password, restoreHeight });
+    this.#pendingCreate = { wallet, name: name.trim() || 'My wallet', network, password };
+    return wallet.getSeed();
+  }
+
+  async finishCreate(): Promise<void> {
+    const p = this.#pendingCreate;
+    if (!p) throw new Error('Nothing to finish');
+    this.#pendingCreate = null;
+    await this.#storeAndEnter(p.wallet, p.name, p.network, p.password);
+  }
+
+  async cancelCreate(): Promise<void> {
+    await this.#pendingCreate?.wallet.close();
+    this.#pendingCreate = null;
+  }
+
+  async restoreWallet(opts: { name: string; network: Network; password: string; seed: string; date?: string; height?: number }): Promise<void> {
+    const words = opts.seed.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length !== 25) throw new Error(`A Monero seed has 25 words (you entered ${words.length})`);
+    let restoreHeight = 0;
+    if (opts.height !== undefined && Number.isFinite(opts.height)) restoreHeight = Math.max(0, Math.floor(opts.height));
+    else if (opts.date) restoreHeight = estimateHeightAt(opts.network, new Date(`${opts.date}T00:00:00Z`), 14);
+    const worker = this.#ensureWorker();
+    const wallet = await Wallet.create(worker, { network: opts.network, password: opts.password, seed: words.join(' '), restoreHeight });
+    await this.#storeAndEnter(wallet, opts.name.trim() || 'Restored wallet', opts.network, opts.password);
+  }
+
+  async #storeAndEnter(wallet: Wallet, name: string, network: Network, password: string): Promise<void> {
+    const data = await wallet.getData();
+    const primaryAddress = await wallet.getPrimaryAddress();
+    const id = crypto.randomUUID();
+    const key = await Vault.create({ id, name, network }, password, { ...data, primaryAddress });
+    const wallets = await Vault.list();
+    const meta = wallets.find((w) => w.id === id)!;
+    this.store.set({ wallets });
+    await this.#enter(wallet, meta, key);
+  }
+
+  async unlock(id: string, password: string): Promise<void> {
+    const { key, payload, meta } = await Vault.unlock(id, password);
+    const worker = this.#ensureWorker();
+    const wallet = await Wallet.open(worker, { network: meta.network, password, keys: payload.keys, cache: payload.cache });
+    await this.#enter(wallet, meta, key);
+  }
+
+  async #enter(wallet: Wallet, meta: VaultMeta, key: CryptoKey): Promise<void> {
+    this.wallet = wallet;
+    this.#key = key;
+    await wallet.listen({
+      onProgress: (p) => this.store.set({ sync: { ...this.state.sync, state: 'syncing', height: p.height, target: p.endHeight, percent: Math.min(100, p.percent * 100) } }),
+      onBalances: (balance, unlocked) => this.store.set({ balance, unlocked }),
+    });
+    const address = await wallet.getPrimaryAddress();
+    this.store.set({ phase: 'wallet', meta, address, sync: { state: 'idle', height: await wallet.getHeight(), target: 0, percent: 0 } });
+    try {
+      await this.#refreshViews();
+      // have a fresh receive address ready (no network needed)
+      if (!this.state.receive) this.store.set({ receive: await wallet.createSubaddress() });
+    } catch (e) {
+      console.warn('could not load wallet history yet:', msg(e));
+    }
+    void this.connect();
+  }
+
+  async lock(): Promise<void> {
+    this.#connectSeq++;
+    this.#stopTimers();
+    this.#paused = true;
+    const w = this.wallet;
+    if (w) {
+      await w.stopSync().catch(() => {});
+      await this.#syncing?.catch(() => {});
+      await this.#save().catch(() => {});
+      await w.close();
+    }
+    this.wallet = null;
+    this.#key = null;
+    this.#primary = null;
+    this.#witnesses = [];
+    this.#paused = false;
+    this.router.newIdentity(); // a new session uses new, unlinkable Tor circuits
+    this.store.set({
+      phase: 'unlock', meta: undefined, address: undefined, receive: undefined, balance: 0n, unlocked: 0n, txs: [],
+      conn: { status: 'idle', message: '', witnesses: [] }, sync: { state: 'idle', height: 0, target: 0, percent: 0 },
+      wallets: await Vault.list(),
+    });
+  }
+
+  async revealSeed(password: string): Promise<string> {
+    const meta = this.state.meta;
+    if (!meta || !this.wallet) throw new Error('No wallet open');
+    await Vault.unlock(meta.id, password); // verifies the password
+    return this.wallet.getSeed();
+  }
+
+  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+    const meta = this.state.meta;
+    if (!meta || !this.wallet) throw new Error('No wallet open');
+    await Vault.unlock(meta.id, oldPassword);
+    await this.#pauseSync(async () => {
+      await this.wallet!.changePassword(oldPassword, newPassword);
+      const data = await this.wallet!.getData();
+      this.#key = await Vault.rekey(meta.id, newPassword, { ...data, primaryAddress: this.state.address ?? '' });
+    });
+  }
+
+  async deleteWallet(id: string): Promise<void> {
+    if (this.state.meta?.id === id) await this.lock();
+    await Vault.remove(id);
+    const wallets = await Vault.list();
+    this.store.set({ wallets, phase: wallets.length ? 'unlock' : 'welcome' });
+  }
+
+  async #save(): Promise<void> {
+    const w = this.wallet;
+    const meta = this.state.meta;
+    if (!w || !this.#key || !meta) return;
+    const data = await w.getData();
+    await Vault.save(meta.id, this.#key, { ...data, primaryAddress: this.state.address ?? '' });
+  }
+
+  // ---------------------------------------------------------- connection --
+
+  #setConn(patch: Partial<ConnState>) {
+    this.store.set({ conn: { ...this.state.conn, ...patch } });
+  }
+
+  async #candidateNodes(network: Network): Promise<string[]> {
+    const cached = this.settings.nodeLists[network];
+    let nodes = cached?.nodes;
+    let source = cached?.source ?? 'cache';
+    if (!cached || Date.now() - cached.at > NODE_LIST_TTL_MS) {
+      try {
+        this.#setConn({ message: 'Fetching the node list from monero.fail over Tor…' });
+        const r = await fetchNodeList(this.router, network);
+        nodes = r.nodes;
+        source = 'monero.fail';
+        this.settings.nodeLists[network] = { at: Date.now(), source, nodes };
+        saveSettings(this.settings);
+      } catch {
+        source = cached ? 'cached monero.fail list' : 'built-in list';
+      }
+    }
+    this.#setConn({ listSource: source });
+    const ranked = rankNodes(nodes ?? [], { allowClearnet: this.settings.allowClearnetNodes }).map((n) => n.url);
+    const builtin = builtinNodes(network).map((n) => n.url);
+    return [...new Set([...ranked, ...builtin])];
+  }
+
+  /** (Re)connect: choose a node, verify it against independent nodes, then sync. */
+  async connect(): Promise<void> {
+    const wallet = this.wallet;
+    const meta = this.state.meta;
+    if (!wallet || !meta) return;
+    const seq = ++this.#connectSeq;
+    const stale = () => seq !== this.#connectSeq || this.wallet !== wallet;
+    this.#stopTimers();
+    if (this.#syncing) {
+      await wallet.stopSync().catch(() => {});
+      await this.#syncing.catch(() => {});
+    }
+    const network = meta.network;
+    const custom: CustomNode | undefined = this.settings.nodeMode === 'custom' ? this.settings.customNodes[network] : undefined;
+    this.#setConn({ status: 'connecting', message: 'Connecting to Tor…', node: undefined, verify: undefined, witnesses: [] });
+    try {
+      let customAddr = null;
+      if (custom) {
+        customAddr = parseNodeUrl(custom.url, NETWORKS[network].defaultRpcPort);
+        if (customAddr.kind === 'local' || customAddr.kind === 'lan') this.router.configure({ localNodes: [customAddr.url] });
+      }
+      const ownNode = !!customAddr && (customAddr.kind === 'local' || customAddr.kind === 'lan');
+      let torOk = true;
+      try {
+        await this.router.startTor();
+      } catch (e) {
+        torOk = false;
+        if (!ownNode) throw new Error(`${msg(e)}. Check the Tor relay in Settings.`);
+      }
+      if (stale()) return;
+
+      let primary: ProbeResult | null = null;
+      let witnesses: ProbeResult[] = [];
+      let verify: VerifyResult | undefined;
+      if (customAddr) {
+        this.#setConn({ message: `Contacting your node ${shortHost(customAddr)}…` });
+        const p = await probeNode(this.router, customAddr.url, network, { username: custom!.username, password: custom!.password });
+        if (!p.ok) throw new Error(`${shortHost(customAddr)}: ${p.error}`);
+        primary = p;
+        if (torOk) {
+          this.#setConn({ message: 'Finding independent nodes to cross-check with…' });
+          const cands = (await this.#candidateNodes(network)).filter((u) => u !== p.url);
+          witnesses = await findHealthyNodes(this.router, cands, network, 2, 3);
+          if (stale()) return;
+          if (witnesses.length) verify = await verifyChain(this.router, p, witnesses);
+        }
+      } else {
+        const cands = await this.#candidateNodes(network);
+        if (stale()) return;
+        let probed = 0;
+        this.#setConn({ message: 'Looking for healthy .onion nodes…' });
+        const healthy = await findHealthyNodes(this.router, cands, network, 4, 4, () => {
+          probed++;
+          if (!stale()) this.#setConn({ message: `Looking for healthy .onion nodes… (${probed} checked)` });
+        });
+        if (stale()) return;
+        if (!healthy.length) throw new Error('No reachable nodes right now. Will retry shortly.');
+        this.#setConn({ message: 'Cross-checking the blockchain with independent nodes…' });
+        let fallback: { p: ProbeResult; w: ProbeResult[]; v: VerifyResult } | null = null;
+        for (const candidate of healthy) {
+          const others = healthy.filter((h) => h !== candidate);
+          const v = await verifyChain(this.router, candidate, others);
+          if (stale()) return;
+          if (v.ok) {
+            primary = candidate;
+            witnesses = others;
+            verify = v;
+            break;
+          }
+          if (!v.disagree.length && !fallback) fallback = { p: candidate, w: others, v };
+        }
+        if (!primary && fallback) ({ p: primary, w: witnesses, v: verify } = fallback);
+        if (!primary) throw new Error('The nodes found disagree about the blockchain, so none can be trusted. Will retry with other nodes.');
+      }
+
+      await wallet.setDaemon(primary.url, { username: custom?.username, password: custom?.password, trusted: ownNode && !!custom?.trusted });
+      if (stale()) return;
+      this.#primary = primary;
+      this.#witnesses = witnesses;
+      this.#lastVerify = Date.now();
+      this.#failures = 0;
+      this.#setConn({
+        status: 'connected',
+        message: verify?.ok ? 'Connected and verified' : verify ? `Connected, but: ${verify.reason}` : 'Connected (not cross-checked: Tor unavailable)',
+        node: { url: primary.url, kind: parseNodeUrl(primary.url).kind, height: primary.info!.height, latencyMs: primary.info!.latencyMs, custom: !!custom },
+        verify,
+        witnesses: witnesses.map((w) => w.url),
+      });
+      this.#scheduleSync(0);
+    } catch (e) {
+      if (stale()) return;
+      this.#setConn({ status: 'error', message: msg(e) });
+      this.#retryTimer = setTimeout(() => void this.connect(), e instanceof PolicyError ? 120_000 : 30_000);
+    }
+  }
+
+  // ----------------------------------------------------------------- sync --
+
+  #stopTimers() {
+    if (this.#retryTimer) clearTimeout(this.#retryTimer);
+    if (this.#syncTimer) clearTimeout(this.#syncTimer);
+    this.#retryTimer = null;
+    this.#syncTimer = null;
+  }
+
+  #scheduleSync(delayMs: number) {
+    if (this.#syncTimer) clearTimeout(this.#syncTimer);
+    this.#syncTimer = setTimeout(() => void this.syncNow(), delayMs);
+  }
+
+  async syncNow(): Promise<void> {
+    if (!this.wallet || this.#paused || this.#syncing || this.state.conn.status !== 'connected') return;
+    const wallet = this.wallet;
+    const run = (async () => {
+      this.store.set({ sync: { ...this.state.sync, state: 'syncing', error: undefined } });
+      try {
+        await wallet.sync();
+        if (this.wallet !== wallet) return;
+        this.#failures = 0;
+        await this.#refreshViews(true);
+        await this.#save();
+        const height = await wallet.getHeight();
+        this.store.set({ sync: { state: 'synced', height, target: height, percent: 100, lastAt: Date.now() } });        if (Date.now() - this.#lastVerify > VERIFY_EVERY_MS) await this.#reverify();
+      } catch (e) {
+        if (this.wallet !== wallet) return;
+        this.#failures++;
+        this.store.set({ sync: { ...this.state.sync, state: 'error', error: msg(e) } });
+        if (this.#failures >= 3) {
+          this.#failures = 0;
+          setTimeout(() => void this.connect(), 0); // try another node
+        }
+      }
+    })();
+    this.#syncing = run;
+    try {
+      await run;
+    } finally {
+      this.#syncing = null;
+    }
+    if (!this.#paused && this.wallet === wallet && this.state.conn.status === 'connected') {
+      const jitter = Math.floor(Math.random() * SYNC_BASE_MS);
+      this.#scheduleSync(this.state.sync.state === 'error' ? 15_000 : SYNC_BASE_MS + jitter);
+    }
+  }
+
+  async #reverify(): Promise<void> {
+    const primary = this.#primary;
+    if (!primary || !this.#witnesses.length) return;
+    const fresh = await probeNode(this.router, primary.url, this.state.meta!.network);
+    const wit = await Promise.all(this.#witnesses.map((w) => probeNode(this.router, w.url, this.state.meta!.network)));
+    const v = await verifyChain(this.router, fresh, wit);
+    this.#lastVerify = Date.now();
+    this.#setConn({ verify: v, message: v.ok ? 'Connected and verified' : `Warning: ${v.reason}` });
+    if (!v.ok && v.disagree.length && !this.state.conn.node?.custom) void this.connect();
+  }
+
+  /** Run fn with background sync stopped (wallet2 can't do two network calls at once). */
+  async #pauseSync<T>(fn: () => Promise<T>): Promise<T> {
+    this.#paused = true;
+    if (this.#syncTimer) clearTimeout(this.#syncTimer);
+    try {
+      if (this.#syncing) {
+        await this.wallet?.stopSync().catch(() => {});
+        await this.#syncing.catch(() => {});
+      }
+      return await fn();
+    } finally {
+      this.#paused = false;
+      if (this.wallet && this.state.conn.status === 'connected') this.#scheduleSync(SYNC_BASE_MS);
+    }
+  }
+
+  async #refreshViews(includePool = false): Promise<void> {
+    const w = this.wallet;
+    if (!w) return;
+    const [{ balance, unlocked }, txs, subs] = await Promise.all([w.getBalances(), w.getTxs(includePool), w.getSubaddresses()]);
+    const fresh = subs.filter((s) => s.index > 0 && !s.used).sort((a, b) => b.index - a.index)[0];
+    this.store.set({ balance, unlocked, txs, receive: fresh ?? this.state.receive });
+  }
+
+  async receiveAddress(forceNew = false): Promise<SubaddressView> {
+    const w = this.wallet;
+    if (!w) throw new Error('No wallet open');
+    if (!forceNew && this.state.receive && !this.state.receive.used) return this.state.receive;
+    const s = await w.createSubaddress();
+    this.store.set({ receive: s });
+    void this.#save().catch(() => {});
+    return s;
+  }
+
+  // ----------------------------------------------------------------- send --
+
+  async validateAddress(address: string): Promise<void> {
+    const meta = this.state.meta;
+    if (!meta) throw new Error('No wallet open');
+    try {
+      await Wallet.validateAddress(this.#ensureWorker(), address, meta.network);
+    } catch {
+      throw new Error(`Not a valid ${NETWORKS[meta.network].label} address`);
+    }
+  }
+
+  #broadcastNode(): ProbeResult | null {
+    const primary = this.#primary;
+    if (!primary) return null;
+    const kind = parseNodeUrl(primary.url).kind;
+    const verified = new Set(this.state.conn.verify?.agree ?? []);
+    const others = this.#witnesses.filter((w) => verified.has(w.url) || !this.state.conn.verify);
+    const onion = others.find((w) => w.url.includes('.onion'));
+    const ownNode = kind === 'local' || kind === 'lan';
+    if (ownNode && !this.settings.broadcastOverTor) return primary;
+    // Broadcast through a different node than the one that saw our decoy
+    // requests, over a fresh circuit, so the two can't be linked.
+    return onion ?? others[0] ?? (ownNode ? primary : primary);
+  }
+
+  async prepareSend(address: string, amountInput: string, priority = 0): Promise<SendReview> {
+    const w = this.wallet;
+    if (!w) throw new Error('No wallet open');
+    if (this.state.conn.status !== 'connected') throw new Error('Not connected to a node yet');
+    const addr = address.trim();
+    await this.validateAddress(addr);
+    const amount = amountInput.trim().toLowerCase() === 'all' ? 'all' : parseXmr(amountInput);
+    const txs = await this.#pauseSync(() => w.prepareSend(addr, amount, priority));
+    const fee = txs.reduce((s, t) => s + t.fee, 0n);
+    const total = txs.reduce((s, t) => s + t.amount, 0n);
+    const weight = txs.reduce((s, t) => s + t.weight, 0);
+    const estimates = (await Promise.all(this.#witnesses.slice(0, 3).map((n) => new DaemonClient(this.router, n.url).getFeeEstimate().catch(() => null))))
+      .filter((e): e is FeeEstimate => !!e);
+    const feeCheck = checkFee(fee, weight, priority, estimates);
+    const b = this.#broadcastNode();
+    return { address: addr, txs, amount: total, fee, feeCheck, broadcastVia: b ? shortHost(b.url) : 'connected node' };
+  }
+
+  async confirmSend(review: SendReview): Promise<{ hashes: string[]; seenBy: number }> {
+    const w = this.wallet;
+    const primary = this.#primary;
+    if (!w || !primary) throw new Error('Not connected');
+    if (review.feeCheck.level === 'block') throw new Error(review.feeCheck.message);
+    const bnode = this.#broadcastNode() ?? primary;
+    let hashes: string[] = [];
+    await this.#pauseSync(async () => {
+      if (bnode.url !== primary.url) {
+        this.router.rotateIsolation(bnode.url);
+        await w.setDaemon(bnode.url);
+      }
+      try {
+        hashes = await w.relay(review.txs.map((t) => t.metadata));
+      } finally {
+        if (bnode.url !== primary.url) {
+          const custom = this.settings.nodeMode === 'custom' ? this.settings.customNodes[this.state.meta!.network] : undefined;
+          await w.setDaemon(primary.url, { username: custom?.username, password: custom?.password, trusted: !!custom?.trusted && ['local', 'lan'].includes(parseNodeUrl(primary.url).kind) });
+        }
+      }
+      await this.#refreshViews();
+      await this.#save();
+    });
+    // Confirm the network has it: ask nodes other than the broadcast node.
+    const checkers = [primary, ...this.#witnesses].filter((n) => n.url !== bnode.url).slice(0, 2);
+    let seenBy = 0;
+    for (let i = 0; i < 10 && checkers.length && seenBy === 0; i++) {
+      const res = await Promise.all(checkers.map((n) => new DaemonClient(this.router, n.url).getTransactions(hashes).then((r) => r.length > 0).catch(() => false)));
+      seenBy = res.filter(Boolean).length;
+      if (!seenBy) await new Promise((r) => setTimeout(r, 6000));
+    }
+    return { hashes, seenBy };
+  }
+
+  // ------------------------------------------------------------- settings --
+
+  updateSettings(patch: Partial<Settings>): void {
+    this.settings = { ...this.settings, ...patch };
+    saveSettings(this.settings);
+    this.router.configure({ relay: this.settings.relay, torMode: this.settings.torMode });
+    this.store.set({ tor: this.router.torStatus });
+  }
+
+  async applyConnectionSettings(patch: Partial<Settings>): Promise<void> {
+    this.updateSettings(patch);
+    if (this.wallet) await this.connect();
+    else if (this.settings.relay) this.router.startTor().catch(() => {});
+  }
+}

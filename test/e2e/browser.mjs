@@ -1,0 +1,205 @@
+// End-to-end test in headless Chrome against the companion server.
+//
+//   node test/e2e/browser.mjs [--wallet B] [--send-to A --amount 0.01] [--timeout-min 40]
+//
+// Resumable: uses a persistent browser profile, so a wallet restored in an
+// earlier run is unlocked instead of restored again.
+import fs from 'node:fs';
+import path from 'node:path';
+import puppeteer from 'puppeteer-core';
+
+const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => {
+  if (a.startsWith('--')) acc.push([a.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : 'true']);
+  return acc;
+}, []));
+const WALLET = args.wallet || 'B';
+const SEND_TO = args['send-to'];
+const AMOUNT = args.amount || '0.01';
+const TIMEOUT = Number(args['timeout-min'] || 40) * 60_000;
+const APP = args.url || 'http://127.0.0.1:8787/';
+const PASSWORD = 'e2e-password-123';
+const OUT = args.out || '/tmp/opencode/e2e';
+const CHROME = process.env.CHROME || '/tmp/opencode/chrome-headless-shell-linux64/chrome-headless-shell';
+const PROFILE = args.profile || '/tmp/opencode/e2e-profile';
+
+fs.mkdirSync(OUT, { recursive: true });
+const wallets = JSON.parse(fs.readFileSync('.test-wallets/stagenet.json', 'utf8'));
+const me = wallets[WALLET];
+const t0 = Date.now();
+const log = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
+let shot = 0;
+const screenshot = async (page, name) => {
+  const file = path.join(OUT, `${String(++shot).padStart(2, '0')}-${name}.png`);
+  await page.screenshot({ path: file });
+  log('screenshot', file);
+};
+
+const browser = await puppeteer.launch({
+  executablePath: CHROME,
+  headless: true,
+  userDataDir: PROFILE,
+  args: ['--no-sandbox', '--window-size=1100,900'],
+  defaultViewport: { width: 1100, height: 900 },
+});
+const page = await browser.newPage();
+const origin = new URL(APP).origin;
+const external = [];
+const httpOrigins = new Map();
+const wsTargets = new Set();
+page.on('console', (m) => {
+  const t = m.text();
+  if (m.type() === 'error' || /error|fail/i.test(t)) log('console.' + m.type() + ':', t.slice(0, 300));
+});
+page.on('pageerror', (e) => log('pageerror:', e.message));
+page.on('request', (r) => {
+  const u = new URL(r.url());
+  if (u.protocol === 'data:' || u.protocol === 'blob:') return;
+  httpOrigins.set(u.origin, (httpOrigins.get(u.origin) || 0) + 1);
+  if (u.origin !== origin) external.push(r.url());
+});
+const cdp = await page.createCDPSession();
+await cdp.send('Network.enable');
+cdp.on('Network.webSocketCreated', ({ url }) => {
+  const u = new URL(url);
+  wsTargets.add(`${u.origin}${u.pathname}`);
+  if (`${u.protocol}//${u.host}` !== origin.replace(/^http/, 'ws')) external.push(url);
+});
+
+const state = () => page.evaluate(() => {
+  const s = window.__xtw?.state;
+  if (!s) return null;
+  return {
+    phase: s.phase, tor: s.tor.state, torMsg: s.tor.message, conn: s.conn.status, connMsg: s.conn.message,
+    node: s.conn.node?.url, verify: s.conn.verify ? { ok: s.conn.verify.ok, reason: s.conn.verify.reason, height: s.conn.verify.height } : null,
+    sync: { ...s.sync }, balance: String(s.balance), unlocked: String(s.unlocked), txs: s.txs.length,
+    activity: window.__xtw.activity.reduce((a, e) => ((a[e.via] = (a[e.via] || 0) + 1), a), {}),
+  };
+});
+const waitFor = async (pred, what, ms = TIMEOUT, every = 5000) => {
+  const end = Date.now() + ms;
+  let last = '';
+  for (;;) {
+    const s = await state();
+    if (s && (await pred(s))) return s;
+    const line = s ? `${s.phase} tor=${s.tor} conn=${s.conn} (${s.connMsg}) sync=${s.sync.state} ${Math.round(s.sync.percent)}% h=${s.sync.height}/${s.sync.target}` : 'no state';
+    if (line !== last) {
+      log(`waiting for ${what}: ${line}`);
+      last = line;
+    }
+    if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, every));
+  }
+};
+const fill = async (selector, value) => {
+  await page.waitForSelector(selector, { visible: true });
+  await page.$eval(selector, (el) => { el.value = ''; });
+  await page.type(selector, value);
+};
+const clickText = async (text, tag = 'button') => {
+  const el = await page.waitForSelector(`::-p-xpath(//${tag}[contains(normalize-space(.), ${JSON.stringify(text)})])`, { visible: true });
+  await el.click();
+};
+
+try {
+  await page.goto(APP, { waitUntil: 'domcontentloaded' });
+  let s = await waitFor((x) => x.phase !== 'boot', 'boot', 60_000, 500);
+  log('phase:', s.phase);
+  await screenshot(page, `start-${s.phase}`);
+
+  if (s.phase === 'welcome') {
+    await clickText('Restore from seed');
+    await page.waitForSelector('textarea');
+    await fill('form input:not([type])', `Wallet ${WALLET}`);
+    await clickText('Stagenet (test)');
+    await fill('textarea', me.seed);
+    await page.$eval('details.advanced', (d) => { d.open = true; });
+    await fill('input[inputmode="numeric"]', String(me.restoreHeight));
+    const pws = await page.$$('input[type="password"]');
+    await pws[0].type(PASSWORD);
+    await pws[1].type(PASSWORD);
+    await screenshot(page, 'restore-form');
+    await clickText('Restore wallet');
+  } else if (s.phase === 'unlock') {
+    await page.type('input[type="password"]', PASSWORD);
+    await clickText('Unlock');
+  }
+
+  s = await waitFor((x) => x.phase === 'wallet', 'wallet to open', 120_000, 1000);
+  await screenshot(page, 'wallet-opened');
+  if (args.node) {
+    // choose "my own node" through the Settings UI
+    await page.click('[data-testid="conn-pill"]');
+    await page.waitForSelector('[data-testid="status"]');
+    const radios = await page.$$('input[name="node"]');
+    await radios[args.node === 'auto' ? 0 : 1].click();
+    if (args.node !== 'auto') {
+      await fill('[data-testid="custom-node"]', args.node);
+      if (args.trusted) await clickText('This is my node', 'label');
+    }
+    await screenshot(page, 'settings-own-node');
+    await clickText('Save & reconnect');
+    await page.waitForFunction(() => !document.querySelector('.modal button.btn-primary[disabled]'), { timeout: 10 * 60_000 });
+    await page.keyboard.press('Escape');
+    const want = args.node === 'auto' ? null : args.node;
+    s = await waitFor((x) => x.conn === 'connected' && (!want || x.node === want), `connection to ${args.node}`, 10 * 60_000);
+  }
+  s = await waitFor((x) => x.conn === 'connected', 'node connection', 10 * 60_000);
+  log('connected:', s.node, 'verify:', JSON.stringify(s.verify));
+  await screenshot(page, 'connected');
+  s = await waitFor((x) => x.sync.state === 'synced', 'sync');
+  log('synced at', s.sync.height, 'balance', s.balance, 'unlocked', s.unlocked, 'txs', s.txs);
+  await screenshot(page, 'synced');
+  if (args.receive) {
+    await clickText('Receive');
+    await page.waitForSelector('[data-testid="receive-address"]', { timeout: 120_000 });
+    log('receive address:', await page.$eval('[data-testid="receive-address"]', (e) => e.textContent));
+    await screenshot(page, 'receive');
+    await page.keyboard.press('Escape');
+  }
+
+  if (SEND_TO) {
+    const dest = wallets[SEND_TO].address;
+    const need = BigInt(Math.round(Number(AMOUNT) * 1e12));
+    s = await waitFor((x) => BigInt(x.unlocked) > need, `unlocked balance > ${AMOUNT} XMR`, TIMEOUT, 15000);
+    await page.click('[data-testid="open-send"]');
+    await fill('[data-testid="send-address"]', dest);
+    await fill('[data-testid="send-amount"]', AMOUNT);
+    await screenshot(page, 'send-form');
+    await page.click('[data-testid="review-send"]');
+    await page.waitForSelector('[data-testid="fee-check"]', { timeout: 10 * 60_000 });
+    const review = await page.evaluate(() => ({
+      amount: document.querySelector('[data-testid="review-amount"]')?.textContent,
+      fee: document.querySelector('[data-testid="review-fee"]')?.textContent,
+      check: document.querySelector('[data-testid="fee-check"]')?.textContent,
+    }));
+    log('review:', JSON.stringify(review));
+    await screenshot(page, 'send-review');
+    await page.click('[data-testid="confirm-send"]');
+    await page.waitForSelector('[data-testid="sent-hash"]', { timeout: 10 * 60_000 });
+    const hashes = await page.$$eval('[data-testid="sent-hash"]', (els) => els.map((e) => e.textContent));
+    log('SENT tx:', hashes.join(','));
+    await screenshot(page, 'sent');
+    await clickText('Done');
+    s = await waitFor((x) => x.txs > 0, 'tx list', 60_000, 2000);
+    await screenshot(page, 'after-send');
+  }
+
+  // open settings to capture the connection status + network activity log
+  await page.click('[data-testid="conn-pill"]');
+  await page.waitForSelector('[data-testid="status"]');
+  await screenshot(page, 'settings-connection');
+  await clickText('Network activity');
+  await screenshot(page, 'settings-activity');
+
+  s = await state();
+  log('final state:', JSON.stringify(s));
+  log('HTTP origins contacted by the browser:', JSON.stringify(Object.fromEntries(httpOrigins)));
+  log('WebSocket endpoints opened:', JSON.stringify([...wsTargets]));
+  log(external.length ? `EXTERNAL REQUESTS: ${external.length} ${external.slice(0, 5).join(' ')}` : 'No request left the browser except to the companion (Tor bridge).');
+} catch (e) {
+  log('E2E FAILED:', e.message);
+  await screenshot(page, 'failure').catch(() => {});
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+}

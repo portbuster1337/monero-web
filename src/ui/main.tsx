@@ -1,0 +1,49 @@
+import { render } from 'preact';
+import { Controller } from '../app/controller.ts';
+import { Toasts, useStore } from './common.tsx';
+import { CreateWallet, RestoreWallet, Unlock, Welcome } from './onboarding.tsx';
+import { WalletHome } from './wallet.tsx';
+import './styles.css';
+
+function App(props: { c: Controller }) {
+  const s = useStore(props.c.store);
+  let screen;
+  switch (s.phase) {
+    case 'boot':
+      screen = <div class="center-card"><p class="muted">Loading…</p></div>;
+      break;
+    case 'welcome':
+      screen = <Welcome c={props.c} />;
+      break;
+    case 'create':
+      screen = <CreateWallet c={props.c} />;
+      break;
+    case 'restore':
+      screen = <RestoreWallet c={props.c} />;
+      break;
+    case 'unlock':
+      screen = <Unlock c={props.c} />;
+      break;
+    case 'wallet':
+      screen = <WalletHome c={props.c} />;
+      break;
+  }
+  return (
+    <>
+      <main>{screen}</main>
+      <Toasts />
+    </>
+  );
+}
+
+const controller = new Controller();
+(globalThis as any).__xtw = controller; // handy for debugging from the console
+render(<App c={controller} />, document.getElementById('app')!);
+void controller.boot();
+
+// Lock when the page is hidden for a long time.
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 30 * 60_000 && controller.state.phase === 'wallet') void controller.lock();
+});

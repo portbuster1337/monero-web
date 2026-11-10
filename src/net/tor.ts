@@ -1,0 +1,173 @@
+// In-browser Tor client (Arti compiled to WebAssembly, via tor-js).
+//
+// The browser itself builds Tor circuits and talks end-to-end encrypted to
+// .onion nodes. The chosen "Tor relay" (a WebSocket bridge or a tor-js KPS
+// gateway) only carries encrypted Tor cells to the first Tor relay.
+
+import { TorClient, Log, storage as torStorage } from 'tor-js/wasm-file';
+import type { ArtiSocketProvider, TorStorage } from 'tor-js/wasm-file';
+import { WsBridgeSocketProvider } from './wsBridge.ts';
+
+export type TorEntry =
+  | { kind: 'bridge'; url: string }      // ws(s):// WebSocket bridge ("Tor relay")
+  | { kind: 'gateway'; address: string } // tor-js KPS gateway "ip:port:certhash"
+  | { kind: 'direct' };                  // Node.js only (tests): direct TCP to relays
+
+export type TorState = 'idle' | 'starting' | 'ready' | 'error' | 'closed';
+
+export interface TorStatus {
+  state: TorState;
+  message: string;
+  startedAt?: number;
+  readyAt?: number;
+  error?: string;
+}
+
+export interface TorFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: Uint8Array | string;
+  isolationKey?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface RawResponse {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: Uint8Array;
+}
+
+/** A failure to open a stream over a Tor circuit (as opposed to an HTTP error). */
+export class TorConnectError extends Error {
+  readonly torKind?: string;
+  readonly timedOut: boolean;
+  constructor(message: string, torKind?: string, timedOut = false) {
+    super(message);
+    this.name = 'TorConnectError';
+    this.torKind = torKind;
+    this.timedOut = timedOut;
+  }
+}
+
+const PROGRESS_PATTERNS: [RegExp, string][] = [
+  [/Downloading certificates/i, 'Downloading Tor directory certificates…'],
+  [/Downloading microdescriptors/i, 'Downloading Tor relay descriptors…'],
+  [/Downloading a consensus|consensus/i, 'Fetching the Tor network consensus…'],
+  [/enough information to build circuits/i, 'Building Tor circuits…'],
+  [/Bootstrap complete/i, 'Connected to the Tor network'],
+];
+
+export class TorTransport {
+  readonly entry: TorEntry;
+  #client: TorClient | null = null;
+  #provider: WsBridgeSocketProvider | null = null;
+  #status: TorStatus = { state: 'idle', message: 'Not started' };
+  #listeners = new Set<(s: TorStatus) => void>();
+  #ready: Promise<void> | null = null;
+  #storage: TorStorage | undefined;
+  readonly logs: string[] = [];
+
+  constructor(entry: TorEntry, opts: { storage?: TorStorage } = {}) {
+    this.entry = entry;
+    this.#storage = opts.storage;
+  }
+
+  get status(): TorStatus {
+    return this.#status;
+  }
+
+  onStatus(fn: (s: TorStatus) => void): () => void {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  }
+
+  #set(patch: Partial<TorStatus>) {
+    this.#status = { ...this.#status, ...patch };
+    for (const fn of this.#listeners) fn(this.#status);
+  }
+
+  #log(level: string, args: unknown[]) {
+    const line = args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(' ');
+    this.logs.push(`${new Date().toISOString().slice(11, 19)} ${level} ${line}`);
+    if (this.logs.length > 400) this.logs.splice(0, this.logs.length - 400);
+    if (this.#status.state === 'starting') {
+      for (const [re, msg] of PROGRESS_PATTERNS) {
+        if (re.test(line)) {
+          this.#set({ message: msg });
+          break;
+        }
+      }
+    }
+  }
+
+  start(): Promise<void> {
+    if (this.#ready) return this.#ready;
+    this.#set({ state: 'starting', message: 'Starting Tor…', startedAt: Date.now(), error: undefined });
+    const log = new Log({ rawLog: (level, ...args) => this.#log(level, args) });
+    const options: ConstructorParameters<typeof TorClient>[0] = { log, logLevel: 'info' };
+    if (this.entry.kind === 'bridge') {
+      this.#provider = new WsBridgeSocketProvider(this.entry.url);
+      options.socketProvider = this.#provider as unknown as ArtiSocketProvider;
+    } else if (this.entry.kind === 'gateway') {
+      options.gateway = this.entry.address;
+    }
+    options.storage = this.#storage ?? (typeof indexedDB !== 'undefined'
+      ? torStorage.addLocking(new torStorage.IndexedDBStorage('xtw-tor'), 'xtw-tor')
+      : new torStorage.MemoryStorage());
+    this.#ready = (async () => {
+      try {
+        this.#client = new TorClient(options);
+        await this.#client.ready();
+        this.#set({ state: 'ready', message: 'Connected to the Tor network', readyAt: Date.now() });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.#set({ state: 'error', message: 'Could not connect to Tor', error: msg });
+        this.#ready = null;
+        this.#client?.close();
+        this.#client = null;
+        throw e;
+      }
+    })();
+    return this.#ready;
+  }
+
+  async fetch(url: string, init: TorFetchInit = {}): Promise<RawResponse> {
+    await this.start();
+    const client = this.#client;
+    if (!client) throw new Error('Tor is not running');
+    const timeout = AbortSignal.timeout(init.timeoutMs ?? 120_000);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    let res: Response;
+    try {
+      res = await client.fetch(url, {
+        method: init.method ?? 'GET',
+        headers: init.headers,
+        body: init.body,
+        signal,
+        anonOptions: init.isolationKey ? { isolationKey: init.isolationKey } : undefined,
+      });
+    } catch (e) {
+      const err = e as Error & { code?: string; torKind?: string };
+      if (timeout.aborted) throw new TorConnectError('Request over Tor timed out', err.torKind, true);
+      if (init.signal?.aborted) throw new Error('Request cancelled');
+      throw new TorConnectError(`Tor request failed: ${err.message}${err.torKind ? ` (${err.torKind})` : ''}`, err.torKind);
+    }
+    const body = new Uint8Array(await res.arrayBuffer());
+    const headers: Record<string, string> = {};
+    res.headers.forEach((v, k) => {
+      headers[k] = v;
+    });
+    return { status: res.status, statusText: res.statusText, headers, body };
+  }
+
+  close(): void {
+    this.#client?.close();
+    this.#provider?.close();
+    this.#client = null;
+    this.#provider = null;
+    this.#ready = null;
+    this.#set({ state: 'closed', message: 'Tor stopped' });
+  }
+}
