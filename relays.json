@@ -1,0 +1,4 @@
+{
+  "comment": "Tor relays this site offers, tried before the wallet's built-in public relays. Entries: a tor-js gateway \"ip:port:certhash\" or a WebSocket bridge \"wss://host/tor\". \"{ws}://{host}/tor\" means a bridge on this same site (see server/index.mjs --public).",
+  "relays": []
+}
