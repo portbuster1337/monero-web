@@ -9,6 +9,7 @@ import { NETWORKS, BLOCK_TIME_S, estimateHeightAt, type Network } from '../moner
 import { builtinNodes, fetchNodeList, findHealthyNodes, probeNode, rankNodes, verifyChain, type ProbeResult, type VerifyResult } from '../monero/nodes.ts';
 import { DaemonClient, type FeeEstimate } from '../monero/daemon.ts';
 import { checkFee, type FeeCheck } from '../monero/fees.ts';
+import { blocksAhead, describeWait, fastPriority } from '../monero/backlog.ts';
 import { parseXmr } from '../monero/units.ts';
 import { WalletWorker } from '../wallet/walletWorker.ts';
 import { Wallet, type TxView, type PreparedTx, type SubaddressView } from '../wallet/wallet.ts';
@@ -34,6 +35,8 @@ export interface SyncState {
   lastAt?: number;
 }
 
+export type Speed = 'standard' | 'fast';
+
 export interface SendReview {
   address: string;
   txs: PreparedTx[];
@@ -41,6 +44,10 @@ export interface SendReview {
   fee: bigint;
   feeCheck: FeeCheck;
   broadcastVia: string;
+  /** when it should confirm, from the pool backlog (unknown if that couldn't be read) */
+  eta?: string;
+  /** "Fast" was chosen but "Standard" would most likely make the same block */
+  fastNotNeeded?: boolean;
 }
 
 export interface AppState {
@@ -67,6 +74,8 @@ export interface AppState {
 }
 
 const SYNC_BASE_MS = 60_000;
+/** between syncs, how often to ask the node whether a new block arrived */
+const NEW_BLOCK_POLL_MS = 20_000;
 const SAVE_EVERY_MS = 5 * 60_000;
 /**
  * A long scan is paused this often to save its progress (a pause costs the
@@ -107,6 +116,8 @@ export class Controller {
   #connectSeq = 0;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #syncTimer: ReturnType<typeof setTimeout> | null = null;
+  #pollTimer: ReturnType<typeof setInterval> | null = null;
+  #polling = false;
   #syncing: Promise<void> | null = null;
   /** set to end the scan loop at its next stop (reconnect, send, lock) */
   #haltSync = false;
@@ -635,13 +646,40 @@ export class Controller {
   #stopTimers() {
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
     if (this.#syncTimer) clearTimeout(this.#syncTimer);
+    if (this.#pollTimer) clearInterval(this.#pollTimer);
     this.#retryTimer = null;
     this.#syncTimer = null;
+    this.#pollTimer = null;
   }
 
   #scheduleSync(delayMs: number) {
     if (this.#syncTimer) clearTimeout(this.#syncTimer);
     this.#syncTimer = setTimeout(() => void this.syncNow(), delayMs);
+    // Notice new blocks (confirmations, incoming payments) within seconds
+    // instead of at the next scheduled sync. The pace is the same whatever the
+    // wallet is doing, so it tells the node nothing (e.g. about a payment just sent).
+    if (!this.#pollTimer) this.#pollTimer = setInterval(() => void this.#pollNewBlock(), NEW_BLOCK_POLL_MS);
+  }
+
+  async #pollNewBlock(): Promise<void> {
+    const primary = this.#primary;
+    const wallet = this.wallet;
+    if (!primary || !wallet || this.#polling || this.#syncing || this.#paused || this.state.conn.status !== 'connected') return;
+    this.#polling = true;
+    try {
+      const custom = this.settings.nodeMode === 'custom' ? this.settings.customNodes[this.state.meta!.network] : undefined;
+      const own = custom && parseNodeUrl(custom.url).url === parseNodeUrl(primary.url).url ? custom : undefined;
+      const height = await new DaemonClient(this.router, primary.url, { username: own?.username, password: own?.password, timeoutMs: 30_000 }).getHeight();
+      if (this.wallet === wallet && this.#primary === primary && !this.#syncing && height > this.state.sync.height) {
+        if (this.#syncTimer) clearTimeout(this.#syncTimer);
+        this.#syncTimer = null;
+        void this.syncNow();
+      }
+    } catch {
+      /* the next scheduled sync notices real problems */
+    } finally {
+      this.#polling = false;
+    }
   }
 
   async syncNow(): Promise<void> {
@@ -812,13 +850,22 @@ export class Controller {
     return onion ?? others[0] ?? primary;
   }
 
-  async prepareSend(address: string, amountInput: string, priority = 0): Promise<SendReview> {
+  /**
+   * Build and sign a transaction for review. Speed "standard" lets wallet2
+   * choose (its low fee when the pool is quiet, normal when busy); "fast"
+   * pays the cheapest fee level that should make the next block, judged from
+   * an independent node's transaction pool.
+   */
+  async prepareSend(address: string, amountInput: string, speed: Speed = 'standard'): Promise<SendReview> {
     const w = this.wallet;
     if (!w) throw new Error('No wallet open');
     if (this.state.conn.status !== 'connected') throw new Error('Not connected to a node yet');
     const addr = address.trim();
     await this.validateAddress(addr);
     const amount = amountInput.trim().toLowerCase() === 'all' ? 'all' : parseXmr(amountInput);
+    const loadNode = this.#witnesses[0] ?? this.#primary;
+    const load = loadNode ? await new DaemonClient(this.router, loadNode.url).getNetworkLoad().catch(() => null) : null;
+    const priority = speed === 'fast' ? (load ? fastPriority(load) : 3) : 0;
     const txs = await this.#pauseSync(() => w.prepareSend(addr, amount, priority));
     const fee = txs.reduce((s, t) => s + t.fee, 0n);
     const total = txs.reduce((s, t) => s + t.amount, 0n);
@@ -827,7 +874,13 @@ export class Controller {
       .filter((e): e is FeeEstimate => !!e);
     const feeCheck = checkFee(fee, weight, priority, estimates);
     const b = this.#broadcastNode();
-    return { address: addr, txs, amount: total, fee, feeCheck, broadcastVia: b ? shortHost(b.url) : 'connected node' };
+    let eta: string | undefined;
+    let fastNotNeeded = false;
+    if (load && weight > 0) {
+      eta = describeWait(blocksAhead(load, fee / BigInt(weight)));
+      fastNotNeeded = speed === 'fast' && blocksAhead(load, load.tiers[0]) === 0;
+    }
+    return { address: addr, txs, amount: total, fee, feeCheck, broadcastVia: b ? shortHost(b.url) : 'connected node', eta, fastNotNeeded };
   }
 
   async confirmSend(review: SendReview): Promise<{ hashes: string[]; seenBy: number }> {

@@ -145,6 +145,23 @@ switching wallets or closing the tab mid-scan loses little work.
 engine's network access is cut, the scan is stopped and saved, and the
 worker holding the keys is terminated.
 
+## Confirmation speed
+
+Monero mines a block about every 2 minutes, and a transaction normally gets
+into the next one: fees only matter when more is waiting than fits in a block.
+
+- **Standard** lets wallet2 choose: its lowest fee when the pool is quiet, the
+  normal fee when blocks are filling up.
+- **Fast** reads the transaction pool of an independent node and pays the
+  cheapest fee level (at least normal) that should make the next block.
+- The review screen shows when the payment should confirm (e.g. *the next
+  block, about 2 min*), and says so when Fast isn't needed.
+- Between syncs the wallet asks its node for the chain height every 20 s, so
+  new blocks (confirmations, incoming payments) show up within seconds. The
+  pace never changes, so it can't tell the node that you just paid someone.
+- Received money (and change) can be spent after **10 confirmations**, about
+  20 minutes. That's a Monero rule; the wallet shows how long is left.
+
 ## Privacy policy in code
 
 `src/net/router.ts` is the only place network requests are made:

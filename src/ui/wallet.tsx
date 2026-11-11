@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { renderSVG } from 'uqr';
-import type { Controller, SendReview } from '../app/controller.ts';
+import type { Controller, SendReview, Speed } from '../app/controller.ts';
 import { formatXmr } from '../monero/units.ts';
+import { BLOCK_MINUTES } from '../monero/backlog.ts';
 import { shortHost } from '../net/addr.ts';
 import type { TxView } from '../wallet/wallet.ts';
 import { CopyButton, ErrorText, Field, Modal, shortAddr, timeAgo, toast, useAction, useStore } from './common.tsx';
@@ -57,6 +58,21 @@ function SyncBar(props: { c: Controller }) {
   return <p class="muted small">Syncing…</p>;
 }
 
+/** Monero rule: received money (and change) can be spent after 10 confirmations. */
+const UNLOCK_CONFIRMATIONS = 10;
+
+function unlockText(tx: TxView): string {
+  if (tx.pending) return `Spendable about ${UNLOCK_CONFIRMATIONS * BLOCK_MINUTES} min after it confirms (${UNLOCK_CONFIRMATIONS} confirmations).`;
+  const left = Math.max(1, UNLOCK_CONFIRMATIONS - tx.confirmations);
+  return `Spendable in about ${left * BLOCK_MINUTES} min (after ${UNLOCK_CONFIRMATIONS} confirmations).`;
+}
+
+/** minutes until all locked money is spendable, if anything is locked */
+function minutesUntilUnlocked(txs: TxView[]): number {
+  const left = txs.filter((t) => t.locked && !t.failed).map((t) => (t.pending ? UNLOCK_CONFIRMATIONS : Math.max(1, UNLOCK_CONFIRMATIONS - t.confirmations)));
+  return left.length ? Math.max(...left) * BLOCK_MINUTES : 0;
+}
+
 function TxRow(props: { tx: TxView; unlockHeight?: number }) {
   const { tx } = props;
   const [open, setOpen] = useState(false);
@@ -77,7 +93,7 @@ function TxRow(props: { tx: TxView; unlockHeight?: number }) {
           {tx.direction === 'out' && <div><span class="muted">Fee</span> {formatXmr(tx.fee)} XMR</div>}
           {tx.height !== undefined && <div><span class="muted">Block</span> {tx.height.toLocaleString()}</div>}
           {tx.destinations.map((d) => <div><span class="muted">To</span> <code>{shortAddr(d.address, 10)}</code> {formatXmr(d.amount)} XMR</div>)}
-          {tx.locked && <div class="muted">Locked: becomes spendable after 10 confirmations.</div>}
+          {tx.locked && <div class="muted">{unlockText(tx)}</div>}
         </div>
       )}
     </li>
@@ -113,19 +129,18 @@ function Receive(props: { c: Controller; onClose: () => void }) {
   );
 }
 
-// 0 = wallet2's automatic priority (cheapest fee that confirms promptly), 3 = elevated
-const PRIORITIES: [number, string][] = [[0, 'Standard'], [3, 'Fast']];
+const SPEEDS: [Speed, string][] = [['standard', 'Standard'], ['fast', 'Fast']];
 
 function Send(props: { c: Controller; onClose: () => void }) {
   const s = useStore(props.c.store);
   const [address, setAddress] = useState('');
   const [amount, setAmount] = useState('');
   const [max, setMax] = useState(false);
-  const [priority, setPriority] = useState(0);
+  const [speed, setSpeed] = useState<Speed>('standard');
   const [review, setReview] = useState<SendReview | null>(null);
   const [done, setDone] = useState<{ hashes: string[]; seenBy: number } | null>(null);
   const prepare = useAction(async () => {
-    setReview(await props.c.prepareSend(address, max ? 'all' : amount, priority));
+    setReview(await props.c.prepareSend(address, max ? 'all' : amount, speed));
   });
   const send = useAction(async () => {
     if (!review) return;
@@ -157,7 +172,9 @@ function Send(props: { c: Controller; onClose: () => void }) {
           <dt>Amount</dt><dd data-testid="review-amount">{formatXmr(review.amount)} XMR</dd>
           <dt>Network fee</dt><dd data-testid="review-fee">{formatXmr(review.fee)} XMR</dd>
           <dt>Total</dt><dd><strong>{formatXmr(review.amount + review.fee)} XMR</strong></dd>
+          {review.eta && <><dt>Confirms in</dt><dd data-testid="review-eta">{review.eta}</dd></>}
         </dl>
+        {review.fastNotNeeded && <p class="note">The network is quiet right now: Standard would most likely make the same block for a lower fee.</p>}
         <p class={`check-line ${fc.level}`} data-testid="fee-check">{fc.level === 'ok' ? '✓' : fc.level === 'warn' ? '⚠' : '✕'} {fc.message}</p>
         <p class="muted small">Broadcast over a fresh Tor circuit via {review.broadcastVia}{review.txs.length > 1 ? ` (${review.txs.length} transactions)` : ''}.</p>
         <ErrorText error={send.error} />
@@ -184,10 +201,12 @@ function Send(props: { c: Controller; onClose: () => void }) {
             <button type="button" class={`btn btn-secondary ${max ? 'active' : ''}`} onClick={() => setMax(!max)}>Max</button>
           </div>
         </Field>
-        <Field label="Speed" hint={priority === 0 ? 'Standard usually confirms within minutes.' : 'Higher fee, for when the network is busy.'}>
+        <Field label="Speed" hint={speed === 'standard'
+          ? 'The lowest fee that confirms promptly: usually the next block, about 2 minutes.'
+          : 'Pays what it takes to get into the next block even when the network is busy.'}>
           <div class="segmented">
-            {PRIORITIES.map(([p, label]) => (
-              <button type="button" class={priority === p ? 'active' : ''} onClick={() => setPriority(p)}>{label}</button>
+            {SPEEDS.map(([id, label]) => (
+              <button type="button" class={speed === id ? 'active' : ''} data-testid={`speed-${id}`} onClick={() => setSpeed(id)}>{label}</button>
             ))}
           </div>
         </Field>
@@ -223,7 +242,11 @@ export function WalletHome(props: { c: Controller }) {
       <section class="balance-card">
         <span class="muted">Balance</span>
         <div class="balance" data-testid="balance">{formatXmr(s.balance)} <span class="unit">XMR</span></div>
-        {s.unlocked !== s.balance && <div class="muted small" data-testid="unlocked">{formatXmr(s.unlocked)} XMR spendable now</div>}
+        {s.unlocked !== s.balance && (
+          <div class="muted small" data-testid="unlocked">
+            {formatXmr(s.unlocked)} XMR spendable now{minutesUntilUnlocked(s.txs) > 0 ? ` · the rest in about ${minutesUntilUnlocked(s.txs)} min` : ''}
+          </div>
+        )}
         <SyncBar c={props.c} />
         <div class="actions">
           <button class="btn btn-secondary btn-lg" onClick={() => setPanel('receive')}>↓ Receive</button>

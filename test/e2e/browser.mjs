@@ -196,6 +196,7 @@ try {
     await page.click('[data-testid="open-send"]');
     await fill('[data-testid="send-address"]', dest);
     await fill('[data-testid="send-amount"]', AMOUNT);
+    if (args.speed === 'fast') await page.click('[data-testid="speed-fast"]');
     await screenshot(page, 'send-form');
     await page.click('[data-testid="review-send"]');
     await page.waitForSelector('[data-testid="fee-check"]', { timeout: 10 * 60_000 });
@@ -203,6 +204,8 @@ try {
       amount: document.querySelector('[data-testid="review-amount"]')?.textContent,
       fee: document.querySelector('[data-testid="review-fee"]')?.textContent,
       check: document.querySelector('[data-testid="fee-check"]')?.textContent,
+      confirmsIn: document.querySelector('[data-testid="review-eta"]')?.textContent,
+      note: document.querySelector('.modal .note')?.textContent,
     }));
     log('review:', JSON.stringify(review));
     await screenshot(page, 'send-review');
@@ -210,10 +213,29 @@ try {
     await page.waitForSelector('[data-testid="sent-hash"]', { timeout: 10 * 60_000 });
     const hashes = await page.$$eval('[data-testid="sent-hash"]', (els) => els.map((e) => e.textContent));
     log('SENT tx:', hashes.join(','));
+    const tSent = Date.now();
     await screenshot(page, 'sent');
     await clickText('Done');
     s = await waitFor((x) => x.txs > 0, 'tx list', 60_000, 2000);
     await screenshot(page, 'after-send');
+    if (args['wait-confirm']) {
+      // how soon after its block is mined does the wallet show the payment as confirmed?
+      const sent = () => page.evaluate((h) => {
+        const t = window.__xtw.state.txs.find((x) => x.hash === h);
+        return t && { pending: t.pending, height: t.height, confirmations: t.confirmations, timestamp: t.timestamp };
+      }, hashes[0]);
+      for (;;) {
+        const tx = await sent();
+        if (tx && !tx.pending && tx.height) {
+          const shownAt = Date.now();
+          log(`CONFIRMED in block ${tx.height} (${tx.confirmations} confirmation${tx.confirmations === 1 ? '' : 's'}), ${Math.round((shownAt - tSent) / 1000)} s after sending; shown ${Math.round(shownAt / 1000 - tx.timestamp)} s after the block's timestamp`);
+          await screenshot(page, 'confirmed');
+          break;
+        }
+        if (Date.now() - tSent > 30 * 60_000) throw new Error('not confirmed within 30 min');
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
   }
 
   // open settings to capture the connection status + network activity log

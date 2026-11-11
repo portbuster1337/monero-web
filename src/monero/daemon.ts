@@ -1,6 +1,7 @@
 // Small monerod RPC client that goes through the NetRouter (so through Tor).
 
 import type { NetRouter } from '../net/router.ts';
+import { parseBacklog, type NetworkLoad } from './backlog.ts';
 
 export interface DaemonInfo {
   height: number;
@@ -119,6 +120,36 @@ export class DaemonClient {
       fees: (r.fees ?? []).map((f) => BigInt(f)),
       quantizationMask: BigInt(r.quantization_mask ?? 1),
     };
+  }
+
+  /** The node's chain height (a tiny request, used to notice new blocks). */
+  async getHeight(): Promise<number> {
+    const r = await this.other<{ height?: number; status?: string }>('/get_height', {}, 'new block?');
+    if (typeof r.height !== 'number' || r.status !== 'OK') throw new RpcError('get_height: malformed response');
+    return r.height;
+  }
+
+  /** What it takes to get into the next block: fee tiers, pool backlog, block size. */
+  async getNetworkLoad(): Promise<NetworkLoad> {
+    const [fees, info, backlogBody] = await Promise.all([
+      this.getFeeEstimate(),
+      this.jsonRpc<{ block_weight_limit?: number }>('get_info', {}, 'network load'),
+      this.router.request({
+        url: `${this.url}/json_rpc`,
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: '0', method: 'get_txpool_backlog' }),
+        isolation: this.opts.isolation,
+        username: this.opts.username,
+        password: this.opts.password,
+        timeoutMs: this.opts.timeoutMs ?? 90_000,
+        purpose: 'network load',
+      }).then((r) => {
+        if (r.status !== 200) throw new RpcError(`get_txpool_backlog: HTTP ${r.status}`, r.status);
+        return r.body;
+      }),
+    ]);
+    const tiers = fees.fees.length >= 4 ? fees.fees : [1n, 5n, 25n, 1000n].map((m) => fees.fee * m);
+    return { tiers, backlog: parseBacklog(backlogBody), zone: Math.floor((info.block_weight_limit ?? 0) / 2) };
   }
 
   async sendRawTransaction(txHex: string): Promise<{ ok: boolean; reason: string; raw: any }> {
