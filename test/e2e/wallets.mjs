@@ -161,7 +161,7 @@ try {
   // ---- lock: the unlock screen offers both wallets
   await page.click('[aria-label="Lock"]');
   s = await waitFor((x) => x.phase === 'unlock', 'unlock screen', 10_000);
-  const options = await page.$$eval('select option', (os) => os.map((o) => o.textContent));
+  const options = await page.$$eval('select:not([data-testid]) option', (os) => os.map((o) => o.textContent));
   check(options.some((o) => o.startsWith('Wallet A')) && options.some((o) => o.startsWith('Wallet B')), `unlock screen lists both wallets (${options.join(' | ')})`);
   await screenshot('unlock-two-wallets');
 } catch (e) {

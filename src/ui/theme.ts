@@ -36,7 +36,11 @@ export function resolveTheme(id: ThemeId, prefersLight: boolean): Exclude<ThemeI
 
 export function applyTheme(id: ThemeId = getTheme()): void {
   const prefersLight = typeof matchMedia === 'function' && matchMedia(LIGHT).matches;
-  document.documentElement.dataset.theme = resolveTheme(id, prefersLight);
+  const root = document.documentElement;
+  // switch at once, without the controls' color transitions
+  root.classList.add('theme-switching');
+  root.dataset.theme = resolveTheme(id, prefersLight);
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
 }
 
 export function setTheme(id: ThemeId): void {
