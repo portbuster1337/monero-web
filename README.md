@@ -1,5 +1,8 @@
 # Monero Tor Wallet
 
+**Use it: <https://portbuster.codeberg.page/xmr-tor-wallet/>** · source:
+<https://codeberg.org/portbuster/xmr-tor-wallet>
+
 A privacy-focused Monero wallet that runs **entirely in your browser** and
 only talks to the Monero network **through Tor**. It's a static website: host
 it on GitHub Pages (or any static host), open it, done — nothing to install,
@@ -35,6 +38,17 @@ The site's host only serves static files (HTML/JS/WASM). It never receives
 keys, addresses, balances or transactions — there's no API to send them to.
 It can see that *someone* loaded the page (like any website); open the wallet
 in Tor Browser, or host your own copy, if that matters to you.
+
+## Host it on Codeberg Pages
+
+The live copy above is hosted this way. Codeberg Pages serves the `pages`
+branch of a repository at `https://<user>.codeberg.page/<repo>/`:
+
+```bash
+git remote add origin https://codeberg.org/<user>/<repo>.git
+npm install
+npm run deploy        # builds and pushes dist/ to the pages branch
+```
 
 ## Host it on GitHub Pages
 

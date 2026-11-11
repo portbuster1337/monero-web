@@ -27,9 +27,15 @@
     "bridge": "node server/index.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "test": "node --test \"test/unit/*.test.ts\"",
-    "postinstall": "node scripts/copy-assets.mjs"
+    "postinstall": "node scripts/copy-assets.mjs",
+    "deploy": "bash scripts/deploy-pages.sh"
   },
   "engines": {
     "node": ">=22.18"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://codeberg.org/portbuster/xmr-tor-wallet.git"
+  },
+  "homepage": "https://portbuster.codeberg.page/xmr-tor-wallet/"
 }
