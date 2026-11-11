@@ -276,7 +276,9 @@ export class NetRouter {
 
   async #send(via: Via, req: NetRequest, host: string, port: number): Promise<RawResponse> {
     const method = req.method ?? 'POST';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...req.headers };
+    // Content-Type only with a body: a plain GET stays a "simple" CORS request
+    // (no preflight), which matters when the browser's own Tor is used.
+    const headers: Record<string, string> = req.body !== undefined ? { 'Content-Type': 'application/json', ...req.headers } : { ...req.headers };
     const isolation = req.isolation ?? this.isolationFor(host, port);
     const timeoutMs = req.timeoutMs ?? 180_000;
     if (via === 'local') return this.#direct(req, method, headers, timeoutMs);

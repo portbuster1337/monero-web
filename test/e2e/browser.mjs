@@ -1,4 +1,4 @@
-// End-to-end test in headless Chrome against the companion server.
+// End-to-end test of the wallet UI in a real headless browser (Chrome or Firefox), against any static copy of the site (e.g. the GitHub Pages emulator, test/e2e/pages-sim.mjs).
 //
 //   node test/e2e/browser.mjs [--wallet B] [--send-to A --amount 0.01] [--timeout-min 40]
 //

@@ -4,8 +4,8 @@
 //
 //   node test/integration/stagenet-wallet.ts <walletName A|B> [sendTo A|B] [amountXmr]
 //
-// Requires the companion server on 127.0.0.1:8787 (bridge) and
-// .test-wallets/stagenet.json (generated test seeds).
+// Needs .test-wallets/stagenet.json (test seeds). RELAY=direct lets Arti dial
+// Tor relays itself (Node only); a wss:// bridge also works.
 
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
