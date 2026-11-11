@@ -1,10 +1,11 @@
 // Manual check: in-browser Tor stack (tor-js + WebSocket bridge) reaching a stagenet .onion node.
 import { TorTransport } from '../../src/net/tor.ts';
+import { parseRelayList } from '../../src/net/relays.ts';
 import { storage } from 'tor-js/wasm-file';
-const bridge = process.argv[2] || 'ws://127.0.0.1:8787/tor';
+const bridge = process.argv[2] || 'ws://127.0.0.1:8787/tor'; // npm run bridge
 const node = process.argv[3] || 'http://ykqlrp7lumcik3ubzz3nfsahkbplfgqshavmgbxb4fauexqzat6idjad.onion:38089';
 const t0 = Date.now();
-const tor = new TorTransport({ kind: 'bridge', url: bridge }, { storage: new storage.MemoryStorage() });
+const tor = new TorTransport(parseRelayList([bridge]), { storage: new storage.MemoryStorage() });
 tor.onStatus((s) => console.log(`[status +${Date.now() - t0}ms] ${s.state}: ${s.message}${s.error ? ' - ' + s.error : ''}`));
 await tor.start();
 const t1 = Date.now();

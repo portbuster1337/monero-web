@@ -14,6 +14,8 @@ export interface NodeEntry {
   lastHeight?: number;
   country?: string;
   label?: string;
+  /** node sends CORS headers, so a browser can call it with plain fetch() */
+  cors?: boolean;
 }
 
 export interface ProbeResult {
@@ -70,6 +72,7 @@ export function parseMoneroFailNodes(raw: any[], network: Network): NodeEntry[] 
       source: 'monero.fail',
       lastHeight: typeof n.last_height === 'number' ? n.last_height : undefined,
       country: n.country_name || undefined,
+      cors: !!n.web_compatible,
     });
   }
   return out;
@@ -119,14 +122,15 @@ export async function fetchNodeList(router: NetRouter, network: Network): Promis
  * behind the best reported height are dropped; order within a tier is random
  * so load (and any single malicious operator's reach) is spread out.
  */
-export function rankNodes(nodes: NodeEntry[], opts: { allowClearnet?: boolean } = {}): NodeEntry[] {
+export function rankNodes(nodes: NodeEntry[], opts: { allowClearnet?: boolean; corsOnly?: boolean } = {}): NodeEntry[] {
   const allowClearnet = opts.allowClearnet ?? true;
   const maxHeight = Math.max(0, ...nodes.map((n) => n.lastHeight ?? 0));
   const fresh = nodes.filter((n) => !n.lastHeight || !maxHeight || n.lastHeight >= maxHeight - 60);
   const tier = (n: NodeEntry) => (n.kind === 'onion' ? 0 : n.url.startsWith('https:') ? 1 : 2);
   const tiers: NodeEntry[][] = [[], [], []];
   for (const n of fresh) {
-    if (n.kind === 'clearnet' && !allowClearnet) continue;
+    if (opts.corsOnly && !n.cors) continue;
+    if (n.kind === 'clearnet' && !allowClearnet && !opts.corsOnly) continue;
     if (n.kind !== 'onion' && n.kind !== 'clearnet') continue;
     tiers[tier(n)].push(n);
   }

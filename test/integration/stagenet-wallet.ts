@@ -26,8 +26,9 @@ const me = wallets[name];
 const t0 = Date.now();
 const log = (...a: unknown[]) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...a);
 
+// RELAY: a tor-js gateway, a wss:// bridge, or "direct" (Node only: Arti dials relays itself)
 const router = new NetRouter(
-  { torMode: 'builtin', relay: process.env.RELAY || 'ws://127.0.0.1:8787/tor', companion: null, localNodes: [] },
+  { relays: (process.env.RELAY || '152.236.3.22:12298:uEiCH0VdbhryzJcMtCfB0vLA4sOvHdQ4hq5w7CopcwU59bQ').split(','), localNodes: [] },
   { torStorage: new storage.MemoryStorage() },
 );
 router.onTorStatus((s) => log('tor:', s.state, s.message));

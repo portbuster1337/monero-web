@@ -1,3 +1,4 @@
+import './polyfills.ts';
 import { render } from 'preact';
 import { Controller } from '../app/controller.ts';
 import { Toasts, useStore } from './common.tsx';
@@ -34,6 +35,13 @@ function App(props: { c: Controller }) {
       <Toasts />
     </>
   );
+}
+
+// Static hosts (e.g. GitHub Pages) can't send frame-ancestors/X-Frame-Options,
+// so refuse to run inside another site's frame (clickjacking).
+if (window.top !== window.self) {
+  document.body.textContent = 'For your safety this wallet does not run inside a frame. Open it directly.';
+  throw new Error('framed');
 }
 
 const controller = new Controller();

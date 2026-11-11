@@ -104,3 +104,15 @@ test('verifyChain: can check the exact block of an incoming payment', async () =
   const tooHigh = await verifyChain(r, probe(p, 100), [probe(a, 100)], 500);
   assert.equal(tooHigh.height, 98, 'falls back to near the tip when the block is not everywhere yet');
 });
+
+test('browser-Tor mode only uses nodes that allow cross-origin requests', () => {
+  const raw = [
+    { url: onion('a'), crypto: 'monero', nettype: 'mainnet', available: true, web_compatible: false, last_height: 10 },
+    { url: 'https://cors.example', crypto: 'monero', nettype: 'mainnet', available: true, web_compatible: true, last_height: 10 },
+    { url: 'https://nocors.example', crypto: 'monero', nettype: 'mainnet', available: true, web_compatible: false, last_height: 10 },
+  ];
+  const nodes = parseMoneroFailNodes(raw, 'mainnet');
+  assert.deepEqual(nodes.map((n) => n.cors), [false, true, false]);
+  assert.deepEqual(rankNodes(nodes, { corsOnly: true }).map((n) => n.url), ['https://cors.example']);
+  assert.equal(rankNodes(nodes).length, 3);
+});

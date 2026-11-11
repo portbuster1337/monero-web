@@ -2,6 +2,7 @@
 // worker, encrypted storage and the UI state together.
 
 import { NetRouter, PolicyError, type ActivityEntry } from '../net/router.ts';
+import { parseRelayList } from '../net/relays.ts';
 import { parseNodeUrl, shortHost, type NodeKind } from '../net/addr.ts';
 import type { TorStatus } from '../net/tor.ts';
 import { NETWORKS, BLOCK_TIME_S, estimateHeightAt, type Network } from '../monero/networks.ts';
@@ -12,15 +13,8 @@ import { parseXmr } from '../monero/units.ts';
 import { WalletWorker } from '../wallet/walletWorker.ts';
 import { Wallet, type TxView, type PreparedTx, type SubaddressView } from '../wallet/wallet.ts';
 import { Vault, type VaultMeta } from '../storage/vault.ts';
-import { loadSettings, saveSettings, defaultRelay, type Settings, type CustomNode } from './settings.ts';
+import { BUILTIN_RELAYS, loadSettings, loadSiteRelays, saveSettings, type Settings, type CustomNode } from './settings.ts';
 import { Store } from './store.ts';
-
-export interface CompanionInfo {
-  version: string;
-  bridge: boolean;
-  systemTor: boolean;
-  localNodes: boolean;
-}
 
 export interface ConnState {
   status: 'idle' | 'connecting' | 'connected' | 'error';
@@ -52,7 +46,9 @@ export interface SendReview {
 export interface AppState {
   phase: 'boot' | 'welcome' | 'create' | 'restore' | 'unlock' | 'wallet';
   wallets: VaultMeta[];
-  companion: CompanionInfo | null;
+  /** relays in use, and the defaults (site + built-in) for the settings screen */
+  relays: string[];
+  defaultRelays: string[];
   secureContext: boolean;
   tor: TorStatus;
   conn: ConnState;
@@ -75,18 +71,6 @@ function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-async function detectCompanion(): Promise<CompanionInfo | null> {
-  try {
-    const res = await fetch('./api/info', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
-    if (!res.ok) return null;
-    const j = await res.json();
-    if (j.app !== 'xmr-tor-wallet') return null;
-    return { version: j.version, bridge: !!j.bridge, systemTor: !!j.systemTor, localNodes: !!j.localNodes };
-  } catch {
-    return null;
-  }
-}
-
 export class Controller {
   readonly store: Store<AppState>;
   settings: Settings;
@@ -106,14 +90,21 @@ export class Controller {
   #verifiedUpTo = 0;
   #lastSave = 0;
   #pendingCreate: { wallet: Wallet; name: string; network: Network; password: string } | null = null;
+  #defaultRelays: string[] = BUILTIN_RELAYS;
+  #torStart: Promise<void> | null = null;
+
+  #effectiveRelays(): string[] {
+    return this.settings.relays.length ? this.settings.relays : this.#defaultRelays;
+  }
 
   constructor() {
     this.settings = loadSettings();
-    this.router = new NetRouter({ torMode: this.settings.torMode, relay: this.settings.relay, companion: null, localNodes: [] });
+    this.router = new NetRouter({ relays: this.settings.relays, localNodes: [] });
     this.store = new Store<AppState>({
       phase: 'boot',
       wallets: [],
-      companion: null,
+      relays: this.settings.relays,
+      defaultRelays: BUILTIN_RELAYS,
       secureContext: typeof window !== 'undefined' ? window.isSecureContext : true,
       tor: this.router.torStatus,
       conn: { status: 'idle', message: '', witnesses: [] },
@@ -140,16 +131,67 @@ export class Controller {
       this.store.set({ phase: 'welcome', bootError: 'This page must be opened from a secure context (https://, http://localhost or a .onion address) so wallet data can be encrypted.' });
       return;
     }
-    const companion = await detectCompanion();
-    if (companion && !this.settings.relay) this.settings.relay = defaultRelay();
-    if (this.settings.torMode === 'system' && !companion?.systemTor) this.settings.torMode = 'builtin';
-    saveSettings(this.settings);
-    this.router.configure({ relay: this.settings.relay, torMode: this.settings.torMode, companion: companion ? '' : null });
+    // Relays this site publishes (relays.json) come first, then the public
+    // ones built into the wallet. Nothing needs to run on the user's machine.
+    const siteRelays = await loadSiteRelays();
+    this.#defaultRelays = [...new Set([...siteRelays, ...BUILTIN_RELAYS])];
+    this.router.configure({ relays: this.#effectiveRelays() });
     const wallets = await Vault.list();
-    this.store.set({ companion, wallets, phase: wallets.length ? 'unlock' : 'welcome', tor: this.router.torStatus });
+    this.store.set({ wallets, phase: wallets.length ? 'unlock' : 'welcome', tor: this.router.torStatus, relays: this.#effectiveRelays(), defaultRelays: this.#defaultRelays });
     // Warm up: load the wallet engine and connect to Tor while the user types.
     this.#ensureWorker();
-    if (this.settings.relay) this.router.startTor().catch(() => {});
+    void this.#startTor().catch(() => {});
+  }
+
+  /**
+   * Start the in-page Tor client. Browsers that already send everything over
+   * Tor (Tor Browser, Brave's Tor windows) block WebRTC, which the public
+   * gateways need; there we use the browser's own Tor connection instead,
+   * once a probe has proven it is really there.
+   */
+  #startTor(): Promise<void> {
+    if (!this.#torStart) {
+      this.#torStart = (async () => {
+        const relays = parseRelayList(this.#effectiveRelays());
+        const webrtc = typeof RTCPeerConnection !== 'undefined';
+        const usable = relays.some((r) => r.kind === 'bridge' || (r.kind === 'gateway' && webrtc));
+        if (usable) {
+          try {
+            await this.router.startTor();
+            return;
+          } catch (e) {
+            if (!(await this.#tryBrowserTor())) throw e;
+            return;
+          }
+        }
+        if (!(await this.#tryBrowserTor())) {
+          throw new PolicyError(webrtc ? 'No usable Tor relay configured.' : 'This browser blocks WebRTC, which the default Tor relays need. Add a WebSocket bridge relay (wss://…) in Settings, or open the wallet in a normal browser.');
+        }
+      })();
+      this.#torStart.catch(() => {
+        this.#torStart = null;
+      });
+    }
+    return this.#torStart;
+  }
+
+  async #tryBrowserTor(): Promise<boolean> {
+    // Only a fallback for when the in-page Tor client can't run (e.g. Tor
+    // Browser, which disables the WebRTC the public relays need). The probe
+    // fetches an .onion URL: Chromium- and Firefox-based browsers refuse to
+    // resolve .onion names (RFC 7686), so in a normal browser it fails locally
+    // without any DNS query. Other engines are only probed without WebRTC.
+    const ua = navigator.userAgent;
+    const blocksOnionDns = /Firefox\/|Chrome\/|Chromium\//.test(ua);
+    if (!blocksOnionDns && typeof RTCPeerConnection !== 'undefined') return false;
+    if (!(await NetRouter.probeBrowserTor())) return false;
+    this.router.configure({ browserTor: true });
+    this.store.set({ tor: this.router.torStatus });
+    return true;
+  }
+
+  get browserTor(): boolean {
+    return !!this.router.settings.browserTor;
   }
 
   #ensureWorker(): WalletWorker {
@@ -216,6 +258,8 @@ export class Controller {
   async #enter(wallet: Wallet, meta: VaultMeta, key: CryptoKey): Promise<void> {
     this.wallet = wallet;
     this.#key = key;
+    // ask the browser not to evict the (encrypted) wallet data under storage pressure
+    void navigator.storage?.persist?.().catch(() => false);
     await wallet.listen({
       onProgress: (p) => this.store.set({ sync: { ...this.state.sync, state: 'syncing', height: p.height, target: p.endHeight, percent: Math.min(100, p.percent * 100) } }),
       onBalances: (balance, unlocked) => this.store.set({ balance, unlocked }),
@@ -305,7 +349,9 @@ export class Controller {
     const cached = this.settings.nodeLists[network];
     let nodes = cached?.nodes;
     let source = cached?.source ?? 'cache';
-    if (!cached || Date.now() - cached.at > NODE_LIST_TTL_MS) {
+    // lists cached before CORS info was recorded can't be used for browser-Tor mode
+    const stale = this.browserTor && !!cached && !cached.nodes.some((n) => n.cors !== undefined);
+    if (!cached || stale || Date.now() - cached.at > NODE_LIST_TTL_MS) {
       try {
         this.#setConn({ message: 'Fetching the node list from monero.fail over Tor…' });
         const r = await fetchNodeList(this.router, network);
@@ -318,8 +364,10 @@ export class Controller {
       }
     }
     this.#setConn({ listSource: source });
-    const ranked = rankNodes(nodes ?? [], { allowClearnet: this.settings.allowClearnetNodes }).map((n) => n.url);
-    const builtin = builtinNodes(network).map((n) => n.url);
+    // the browser's own Tor can only call nodes that allow cross-origin requests
+    const corsOnly = this.browserTor;
+    const ranked = rankNodes(nodes ?? [], { allowClearnet: this.settings.allowClearnetNodes, corsOnly }).map((n) => n.url);
+    const builtin = corsOnly ? [] : builtinNodes(network).map((n) => n.url);
     return [...new Set([...ranked, ...builtin])];
   }
 
@@ -348,10 +396,13 @@ export class Controller {
       const ownNode = !!customAddr && (customAddr.kind === 'local' || customAddr.kind === 'lan');
       let torOk = true;
       try {
-        await this.router.startTor();
+        await this.#startTor();
       } catch (e) {
         torOk = false;
-        if (!ownNode) throw new Error(`${msg(e)}. Check the Tor relay in Settings.`);
+        if (!ownNode) {
+          const m = msg(e);
+          throw new Error(/[.!]$/.test(m) ? m : `${m}. Check the Tor relays in Settings.`);
+        }
       }
       if (stale()) return;
 
@@ -632,13 +683,14 @@ export class Controller {
   updateSettings(patch: Partial<Settings>): void {
     this.settings = { ...this.settings, ...patch };
     saveSettings(this.settings);
-    this.router.configure({ relay: this.settings.relay, torMode: this.settings.torMode });
-    this.store.set({ tor: this.router.torStatus });
+    this.router.configure({ relays: this.#effectiveRelays(), browserTor: false });
+    this.#torStart = null;
+    this.store.set({ tor: this.router.torStatus, relays: this.#effectiveRelays() });
   }
 
   async applyConnectionSettings(patch: Partial<Settings>): Promise<void> {
     this.updateSettings(patch);
     if (this.wallet) await this.connect();
-    else if (this.settings.relay) this.router.startTor().catch(() => {});
+    else void this.#startTor().catch(() => {});
   }
 }

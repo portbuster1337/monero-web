@@ -1,9 +1,8 @@
 import { useState } from 'preact/hooks';
 import type { Controller } from '../app/controller.ts';
 import type { CustomNode } from '../app/settings.ts';
-import { defaultRelay } from '../app/settings.ts';
 import { parseNodeUrl, shortHost } from '../net/addr.ts';
-import { parseTorEntry } from '../net/router.ts';
+import { parseRelayList } from '../net/relays.ts';
 import { NETWORKS } from '../monero/networks.ts';
 import { ErrorText, Field, Modal, toast, useAction, useStore } from './common.tsx';
 
@@ -15,7 +14,7 @@ function Status(props: { c: Controller }) {
   return (
     <dl class="status" data-testid="status">
       <dt>Tor</dt>
-      <dd>{props.c.settings.torMode === 'system' ? 'System Tor daemon (via companion)' : `${tor.message}${tor.state === 'ready' ? torTime : ''}`}{tor.error ? ` — ${tor.error}` : ''}</dd>
+      <dd>{tor.message}{tor.state === 'ready' ? torTime : ''}{tor.via ? ` via ${tor.via}` : ''}{tor.error ? ` — ${tor.error}` : ''}</dd>
       <dt>Node</dt>
       <dd>
         {node ? (
@@ -50,7 +49,7 @@ function Activity(props: { c: Controller }) {
       {items.map((a) => (
         <li>
           <span class="muted">{new Date(a.at).toLocaleTimeString()}</span>
-          <span class={`route route-${a.via}`}>{a.via === 'tor' ? 'Tor' : a.via === 'system-tor' ? 'System Tor' : a.via === 'local' ? 'Direct (own node)' : 'Blocked'}</span>
+          <span class={`route route-${a.via}`}>{a.via === 'tor' ? 'Tor' : a.via === 'local' ? 'Direct (own node)' : 'Blocked'}</span>
           <code>{a.kind === 'onion' ? `${a.host.slice(0, 10)}….onion` : a.host}</code>
           <span class="muted">{a.purpose ?? a.path}</span>
           <span class={a.error ? 'bad' : 'muted'}>{a.error ? 'error' : `${a.status ?? ''} ${a.ms !== undefined ? `${a.ms}ms` : ''}`}</span>
@@ -66,8 +65,8 @@ function Connection(props: { c: Controller }) {
   const st = props.c.settings;
   const network = s.meta?.network ?? 'mainnet';
   const existing = st.customNodes[network];
-  const [torMode, setTorMode] = useState(st.torMode);
-  const [relay, setRelay] = useState(st.relay || defaultRelay());
+  const [customRelays, setCustomRelays] = useState(st.relays.length > 0);
+  const [relayText, setRelayText] = useState((st.relays.length ? st.relays : s.defaultRelays).join('\n'));
   const [nodeMode, setNodeMode] = useState(st.nodeMode);
   const [url, setUrl] = useState(existing?.url ?? '');
   const [user, setUser] = useState(existing?.username ?? '');
@@ -83,7 +82,8 @@ function Connection(props: { c: Controller }) {
   }
   const own = kind === 'local' || kind === 'lan';
   const save = useAction(async () => {
-    if (torMode === 'builtin') parseTorEntry(relay);
+    const relays = customRelays ? relayText.split('\n').map((l) => l.trim()).filter(Boolean) : [];
+    if (customRelays && !parseRelayList(relays).length) throw new Error('Add at least one Tor relay');
     let customNodes = st.customNodes;
     if (nodeMode === 'custom') {
       const a = parseNodeUrl(url, NETWORKS[network].defaultRpcPort);
@@ -91,7 +91,7 @@ function Connection(props: { c: Controller }) {
       const node: CustomNode = { url: a.url, username: user || undefined, password: pass || undefined, trusted: own && trusted };
       customNodes = { ...customNodes, [network]: node };
     }
-    await props.c.applyConnectionSettings({ torMode, relay, nodeMode, customNodes, allowClearnetNodes: allowClearnet, broadcastOverTor: overTor });
+    await props.c.applyConnectionSettings({ relays, nodeMode, customNodes, allowClearnetNodes: allowClearnet, broadcastOverTor: overTor });
     toast('Connection settings saved', 'ok');
   });
   return (
@@ -99,21 +99,23 @@ function Connection(props: { c: Controller }) {
       e.preventDefault();
       void save.run();
     }}>
-      <h3>Tor</h3>
+      <h3>Tor relays</h3>
+      <p class="muted small">Tor runs inside this page. Browsers can't reach the Tor network directly, so a relay forwards the page's encrypted Tor traffic to it. A relay can't see what you do or which node you use — only your IP address, like any Tor entry point.</p>
       <div class="choice">
         <label class="radio">
-          <input type="radio" name="tor" checked={torMode === 'builtin'} onChange={() => setTorMode('builtin')} />
-          <span><strong>Built-in Tor</strong> — Tor runs inside this page. The relay below only forwards encrypted Tor traffic; it can't see what you do.</span>
+          <input type="radio" name="relays" checked={!customRelays} onChange={() => {
+            setCustomRelays(false);
+            setRelayText(s.defaultRelays.join('\n'));
+          }} />
+          <span><strong>Default relays</strong> — public relays that come with this wallet{s.defaultRelays.length > 1 ? ' and this site' : ''}.</span>
         </label>
-        {torMode === 'builtin' && (
-          <Field label="Tor relay" hint="A WebSocket bridge (ws:// or wss://, e.g. the one built into the companion server) or a tor-js gateway (ip:port:certhash).">
-            <input class="mono" value={relay} data-testid="relay" onInput={(e) => setRelay((e.target as HTMLInputElement).value.trim())} />
-          </Field>
-        )}
-        <label class={`radio ${s.companion?.systemTor ? '' : 'disabled'}`}>
-          <input type="radio" name="tor" disabled={!s.companion?.systemTor} checked={torMode === 'system'} onChange={() => setTorMode('system')} />
-          <span><strong>System Tor</strong> — use the Tor daemon on this computer (through the companion server).{!s.companion?.systemTor && ' Not detected.'}</span>
+        <label class="radio">
+          <input type="radio" name="relays" checked={customRelays} onChange={() => setCustomRelays(true)} />
+          <span><strong>My relays</strong> — e.g. one you run yourself.</span>
         </label>
+        <Field label={customRelays ? 'Relays (one per line, tried in order)' : 'In use'} hint="A tor-js gateway (ip:port:certhash) or a WebSocket bridge (wss://host/tor).">
+          <textarea class="mono" rows={3} spellcheck={false} data-testid="relays" disabled={!customRelays} value={relayText} onInput={(e) => setRelayText((e.target as HTMLTextAreaElement).value)} />
+        </Field>
       </div>
 
       <h3>Node</h3>
@@ -133,10 +135,10 @@ function Connection(props: { c: Controller }) {
             </Field>
             {own && (
               <div class="note">
-                {kind === 'lan' ? 'A node on your local network' : 'A node on this computer'} is reached directly — Tor cannot reach private networks.
+                {kind === 'lan' ? 'A node on your local network' : 'A node on this computer'} is reached directly by your browser — Tor cannot reach private networks. The node must allow this page: start it with <code>--rpc-access-control-origins {location.origin}</code>.
+                {kind === 'lan' && location.protocol === 'https:' && url.startsWith('http:') && ' Most browsers block plain-http LAN addresses on https pages (Chrome asks for permission): give the node https (--rpc-ssl), or use its .onion address instead.'}
                 {kind === 'lan' && ' Traffic to it is not encrypted on your network unless it uses https.'}
-                {!s.companion?.localNodes && ' Without the companion server the node must allow this page in --rpc-access-control-origins.'}
-                {' '}Run it with <code>--tx-proxy tor,127.0.0.1:9050,disable_noise</code> so it also relays over Tor.
+                {' '}Your transactions are still broadcast over Tor.
                 <label class="check">
                   <input type="checkbox" checked={trusted} onChange={(e) => setTrusted((e.target as HTMLInputElement).checked)} />
                   This is my node — trust it
@@ -145,7 +147,7 @@ function Connection(props: { c: Controller }) {
             )}
             {kind === 'clearnet' && <div class="note">Clearnet nodes are reached through a Tor exit relay. A .onion node is more private.</div>}
             <details class="advanced">
-              <summary>Login (if the node uses --rpc-login)</summary>
+              <summary>Login (if the node uses --rpc-login; the password is not saved)</summary>
               <div class="row">
                 <input placeholder="username" value={user} onInput={(e) => setUser((e.target as HTMLInputElement).value)} />
                 <input placeholder="password" type="password" value={pass} onInput={(e) => setPass((e.target as HTMLInputElement).value)} />

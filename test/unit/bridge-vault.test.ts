@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RelayAllowlist, isNonPublicIp, normalizeHostPort } from '../../server/relays.mjs';
+import { RelayAllowlist, isNonPublicIp, normalizeHostPort } from '../../bridge/relays.mjs';
 import { deriveKey, seal, unseal } from '../../src/storage/vault.ts';
 
 test('bridge never dials private or special addresses', () => {

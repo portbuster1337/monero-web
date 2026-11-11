@@ -1,16 +1,20 @@
 import { defineConfig, type Plugin } from 'vite';
 
-// The companion server (npm start) provides the Tor bridge and local-node
-// proxy; during `vite dev` we forward those paths to it.
-const companion = process.env.XTW_COMPANION || 'http://127.0.0.1:8787';
+// The wallet is a static site: every action (Tor, scanning, signing,
+// verification) runs in the browser. Any static host works — GitHub Pages,
+// IPFS, nginx, `npx vite preview`. All URLs are relative (base './'), so it
+// also works from a sub-path like https://user.github.io/repo/.
 
-// Fallback CSP for static hosting. The companion server sends a stricter one
-// as a header (both are enforced; the stricter wins).
+// Static hosts like GitHub Pages can't send security headers, so the policy
+// ships inside the page. connect-src can't express "private IPs only" or
+// "via Tor only"; that is enforced in code (src/net/router.ts is the single
+// place network requests are made). http:/https: are needed for your own
+// node on this machine/LAN, and for Tor Browser mode.
 const CSP = [
   "default-src 'none'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "worker-src 'self'",
-  "connect-src 'self' ws: wss: data:",
+  "connect-src 'self' ws: wss: https: http: data:",
   "img-src 'self' data: blob:",
   "style-src 'self'",
   "font-src 'self'",
@@ -29,6 +33,9 @@ function cspMeta(): Plugin {
   };
 }
 
+// GitHub Pages runs Jekyll, which drops files whose names start with "_".
+const noUnderscore = (name: string) => name.replace(/^_+/, '');
+
 export default defineConfig({
   base: './',
   plugins: [cspMeta()],
@@ -39,14 +46,16 @@ export default defineConfig({
     assetsInlineLimit: 0,
     sourcemap: false,
     chunkSizeWarningLimit: 6000,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: (chunk) => `assets/${noUnderscore(chunk.name)}-[hash].js`,
+        assetFileNames: (asset) => `assets/${noUnderscore((asset.names?.[0] ?? 'asset').replace(/\.[^.]+$/, ''))}-[hash][extname]`,
+      },
+    },
   },
   // keep tor-js un-prebundled so its `new URL('…wasm', import.meta.url)` resolves
   optimizeDeps: { exclude: ['tor-js'] },
-  server: {
-    host: '127.0.0.1',
-    proxy: {
-      '/api': { target: companion, changeOrigin: false },
-      '/tor': { target: companion.replace(/^http/, 'ws'), ws: true, changeOrigin: false },
-    },
-  },
+  server: { host: '127.0.0.1' },
+  preview: { host: '127.0.0.1' },
 });

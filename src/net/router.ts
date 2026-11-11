@@ -1,29 +1,36 @@
 // The single choke point for all network traffic of the wallet.
 //
 // Policy:
-//  * .onion and clearnet nodes are only ever reached through Tor (in-browser
-//    Tor via the chosen relay, or the system Tor daemon via the companion).
-//  * local/LAN nodes are reached directly, but only after the user explicitly
-//    added them (Tor cannot reach private addresses).
+//  * .onion and clearnet nodes are only ever reached through Tor (the Tor
+//    client running inside this page).
+//  * local/LAN nodes are reached directly by the browser, but only after the
+//    user explicitly added one as their own node (Tor cannot reach private
+//    networks).
 //  * I2P and anything else is refused. There is no code path that sends a
 //    request to a public host without Tor.
 
 import { parseNodeUrl, type NodeKind } from './addr.ts';
-import { TorTransport, TorConnectError, type TorEntry, type TorStatus, type RawResponse } from './tor.ts';
+import { TorTransport, TorConnectError, type TorStatus, type RawResponse } from './tor.ts';
+import { parseRelayList } from './relays.ts';
+import { anySignal, timeoutSignal } from './signals.ts';
 import { md5Hex } from './md5.ts';
 import type { TorStorage } from 'tor-js/wasm-file';
 
-export type TorMode = 'builtin' | 'system';
-
 export interface NetSettings {
-  torMode: TorMode;
-  /** builtin mode: "ws(s)://…" WebSocket bridge or "ip:port:certhash" tor-js gateway */
-  relay: string;
-  /** base URL of the companion server ("" = same origin), null if none */
-  companion: string | null;
+  /** Tor relay entry points, in order of preference (see relays.ts) */
+  relays: string[];
   /** normalized origins of local/LAN nodes the user approved for direct access */
   localNodes: string[];
+  /**
+   * The browser itself routes all traffic over Tor (Tor Browser, Brave's Tor
+   * windows): use plain fetch() instead of the in-page Tor client. Only set
+   * after probeBrowserTor() proved it.
+   */
+  browserTor?: boolean;
 }
+
+/** monero.fail's onion mirror: reachable (with CORS) only if the browser uses Tor */
+export const BROWSER_TOR_PROBE = 'http://livk2fpdv4xjnjrbxfz2tw3ptogqacn2dwfzxbxr3srinryxrcewemid.onion/api/v1/nodes/?crypto=monero&network=stagenet&type=onion&per_page=1';
 
 export interface NetRequest {
   url: string;
@@ -40,7 +47,7 @@ export interface NetRequest {
   purpose?: string;
 }
 
-export type Via = 'tor' | 'system-tor' | 'local';
+export type Via = 'tor' | 'local';
 
 export interface NetResponse extends RawResponse {
   via: Via;
@@ -65,21 +72,11 @@ export class PolicyError extends Error {
   }
 }
 
-export function parseTorEntry(relay: string): TorEntry {
-  const r = relay.trim();
-  if (r === 'direct') return { kind: 'direct' };
-  if (/^wss?:\/\//i.test(r)) return { kind: 'bridge', url: r };
-  if (/^[^\s/]+:\d{1,5}:[A-Za-z0-9_-]{20,}$/.test(r)) return { kind: 'gateway', address: r };
-  throw new PolicyError('Tor relay must be a ws:// or wss:// bridge URL, or a tor-js gateway address (ip:port:certhash)');
-}
-
 function randomId(): string {
   const b = new Uint8Array(12);
   crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 }
-
-const enc = new TextEncoder();
 
 function parseDigestChallenge(header: string): Record<string, string> | null {
   const m = /Digest\s+(.*)/i.exec(header);
@@ -107,6 +104,18 @@ export function digestAuthHeader(ch: Record<string, string>, method: string, uri
   return h;
 }
 
+/** Explain why a direct request to the user's own node failed (CORS, mixed content…). */
+export function explainDirectFailure(url: string, e: unknown): string {
+  const pageHttps = typeof location !== 'undefined' && location.protocol === 'https:';
+  const u = new URL(url);
+  const hints: string[] = [];
+  if (pageHttps && u.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) {
+    hints.push('this page is https, so browsers block plain-http LAN addresses: enable https on the node (--rpc-ssl) or use its .onion address');
+  }
+  hints.push(`the node must allow this page: start monerod with --rpc-access-control-origins ${typeof location !== 'undefined' ? location.origin : '<this site>'}`);
+  return `Could not reach your node at ${u.host} (${(e as Error).message}). Check that ${hints.join('; and ')}.`;
+}
+
 export class NetRouter {
   #settings: NetSettings;
   #tor: TorTransport | null = null;
@@ -119,7 +128,7 @@ export class NetRouter {
   onActivity: ((e: ActivityEntry) => void) | null = null;
 
   constructor(settings: NetSettings, opts: { torStorage?: TorStorage } = {}) {
-    this.#settings = { ...settings, localNodes: [...settings.localNodes] };
+    this.#settings = { relays: [...settings.relays], localNodes: [...settings.localNodes], browserTor: !!settings.browserTor };
     this.#torStorage = opts.torStorage;
   }
 
@@ -128,7 +137,7 @@ export class NetRouter {
   }
 
   get torStatus(): TorStatus {
-    if (this.#settings.torMode === 'system') return { state: 'ready', message: 'Using the system Tor daemon' };
+    if (this.#settings.browserTor) return { state: 'ready', message: "Using this browser's own Tor connection", via: 'this browser (Tor Browser)' };
     return this.#tor?.status ?? { state: 'idle', message: 'Tor not started' };
   }
 
@@ -145,15 +154,16 @@ export class NetRouter {
     for (const fn of this.#statusListeners) fn(s);
   }
 
-  /** Apply new settings; restarts Tor if the relay changed. */
+  /** Apply new settings; restarts Tor if the relays changed. */
   configure(next: Partial<NetSettings>): void {
     const prev = this.#settings;
-    this.#settings = { ...prev, ...next, localNodes: [...(next.localNodes ?? prev.localNodes)] };
-    if (prev.relay !== this.#settings.relay || prev.torMode !== this.#settings.torMode) {
+    this.#settings = { relays: [...(next.relays ?? prev.relays)], localNodes: [...(next.localNodes ?? prev.localNodes)], browserTor: next.browserTor ?? prev.browserTor };
+    if (prev.browserTor !== this.#settings.browserTor) this.#emitStatus(this.torStatus);
+    if (prev.relays.join('\n') !== this.#settings.relays.join('\n')) {
       this.#tor?.close();
       this.#unsubTor?.();
       this.#tor = null;
-      this.#session = randomId(); // new relay -> new circuits, unlinkable to the old ones
+      this.#session = randomId(); // new relays -> new circuits, unlinkable to the old ones
       this.#emitStatus(this.torStatus);
     }
   }
@@ -165,13 +175,35 @@ export class NetRouter {
 
   /** Start Tor ahead of the first request. */
   async startTor(): Promise<void> {
-    if (this.#settings.torMode === 'system') return;
+    if (this.#settings.browserTor) return;
     await this.#torTransport().start();
+  }
+
+  /**
+   * True if this browser itself sends traffic over Tor (Tor Browser, Brave's
+   * Tor windows). The probe fetches an .onion URL: normal browsers refuse to
+   * resolve .onion names at all (RFC 7686), so nothing leaves the machine
+   * unless the browser uses Tor.
+   */
+  static async probeBrowserTor(timeoutMs = 45_000): Promise<boolean> {
+    try {
+      const res = await fetch(BROWSER_TOR_PROBE, { mode: 'cors', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: timeoutSignal(timeoutMs) });
+      return res.ok && Array.isArray((await res.json())?.nodes);
+    } catch {
+      return false;
+    }
   }
 
   #torTransport(): TorTransport {
     if (!this.#tor) {
-      const tor = new TorTransport(parseTorEntry(this.#settings.relay), { storage: this.#torStorage });
+      let entries;
+      try {
+        entries = parseRelayList(this.#settings.relays);
+      } catch (e) {
+        throw new PolicyError((e as Error).message);
+      }
+      if (!entries.length) throw new PolicyError('No Tor relay configured. Add one in Settings → Connection.');
+      const tor = new TorTransport(entries, { storage: this.#torStorage });
       this.#unsubTor = tor.onStatus((s) => this.#emitStatus(s));
       this.#tor = tor;
     }
@@ -200,7 +232,7 @@ export class NetRouter {
     switch (addr.kind) {
       case 'onion':
       case 'clearnet':
-        return { kind: addr.kind, via: this.#settings.torMode === 'system' ? 'system-tor' : 'tor' };
+        return { kind: addr.kind, via: 'tor' };
       case 'local':
       case 'lan':
         if (!this.#settings.localNodes.includes(addr.url)) {
@@ -247,55 +279,30 @@ export class NetRouter {
     const headers: Record<string, string> = { 'Content-Type': 'application/json', ...req.headers };
     const isolation = req.isolation ?? this.isolationFor(host, port);
     const timeoutMs = req.timeoutMs ?? 180_000;
-    if (via === 'tor') {
-      const tor = this.#torTransport();
-      const opts = { method, headers, body: req.body, timeoutMs, signal: req.signal };
-      try {
-        return await tor.fetch(req.url, { ...opts, isolationKey: isolation });
-      } catch (e) {
-        // A stream that failed to open (exit DNS failure, unreachable intro
-        // point, …) keeps failing on the same circuit: retry once on a new one.
-        if (!(e instanceof TorConnectError) || e.timedOut || req.signal?.aborted) throw e;
-        if (!req.isolation) this.#salts.set(`${host}:${port}`, randomId());
-        const retryKey = req.isolation ? `${req.isolation}:retry:${randomId()}` : this.isolationFor(host, port);
-        return tor.fetch(req.url, { ...opts, isolationKey: retryKey });
-      }
+    if (via === 'local') return this.#direct(req, method, headers, timeoutMs);
+    if (this.#settings.browserTor) return this.#direct(req, method, headers, timeoutMs, true);
+    const tor = this.#torTransport();
+    const opts = { method, headers, body: req.body, timeoutMs, signal: req.signal };
+    try {
+      return await tor.fetch(req.url, { ...opts, isolationKey: isolation });
+    } catch (e) {
+      // A stream that failed to open (exit DNS failure, unreachable intro
+      // point, …) keeps failing on the same circuit: retry once on a new one.
+      if (!(e instanceof TorConnectError) || e.timedOut || req.signal?.aborted) throw e;
+      if (!req.isolation) this.#salts.set(`${host}:${port}`, randomId());
+      const retryKey = req.isolation ? `${req.isolation}:retry:${randomId()}` : this.isolationFor(host, port);
+      return tor.fetch(req.url, { ...opts, isolationKey: retryKey });
     }
-    const companion = this.#settings.companion;
-    if (via === 'system-tor' && companion === null) throw new PolicyError('System Tor mode needs the companion server');
-    if (via === 'local' && companion === null) return this.#direct(req, method, headers, timeoutMs);
-    const endpoint = `${companion ?? ''}${via === 'system-tor' ? '/api/proxy' : '/api/local'}`;
-    const fwdHeaders: Record<string, string> = { 'x-xtw': '1', 'x-target': req.url, 'x-method': method, 'x-isolation': isolation };
-    if (headers.Authorization) fwdHeaders.authorization = headers.Authorization;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: fwdHeaders,
-      body: typeof req.body === 'string' ? enc.encode(req.body) : req.body ? new Uint8Array(req.body) : undefined,
-      signal: req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-      credentials: 'same-origin',
-      cache: 'no-store',
-      referrerPolicy: 'no-referrer',
-    });
-    const body = new Uint8Array(await res.arrayBuffer());
-    if (!res.headers.get('x-upstream-status')) {
-      throw new Error(`companion: ${res.status} ${new TextDecoder().decode(body).slice(0, 200)}`);
-    }
-    const out: Record<string, string> = {};
-    const ct = res.headers.get('x-upstream-content-type');
-    if (ct) out['content-type'] = ct;
-    const wa = res.headers.get('x-upstream-www-authenticate');
-    if (wa) out['www-authenticate'] = wa;
-    return {
-      status: Number(res.headers.get('x-upstream-status')),
-      statusText: decodeURIComponent(res.headers.get('x-upstream-status-text') || ''),
-      headers: out,
-      body,
-    };
   }
 
-  /** Direct browser fetch: only ever used for user-approved local/LAN nodes. */
-  async #direct(req: NetRequest, method: string, headers: Record<string, string>, timeoutMs: number): Promise<RawResponse> {
-    const res = await fetch(req.url, {
+  /**
+   * Plain browser fetch: only for user-approved local/LAN nodes, or for
+   * remote nodes when the browser itself is proven to route over Tor.
+   */
+  async #direct(req: NetRequest, method: string, headers: Record<string, string>, timeoutMs: number, overBrowserTor = false): Promise<RawResponse> {
+    const addr = parseNodeUrl(new URL(req.url).origin);
+    if (overBrowserTor && (addr.kind === 'local' || addr.kind === 'lan')) throw new PolicyError('internal: private address on the Tor path');
+    const init: RequestInit & { targetAddressSpace?: string } = {
       method,
       headers,
       body: typeof req.body === 'string' ? req.body : req.body ? new Uint8Array(req.body) : undefined,
@@ -303,8 +310,21 @@ export class NetRouter {
       credentials: 'omit',
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
-      signal: req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-    });
+      signal: anySignal([req.signal, timeoutSignal(timeoutMs)]),
+      // Chrome's Local Network Access: lets an https page reach a plain-http
+      // node on this machine/LAN after the user allows it ("loopback" for
+      // localhost, "local" for the LAN); ignored by other browsers.
+      targetAddressSpace: overBrowserTor ? undefined : addr.kind === 'local' ? 'loopback' : 'local',
+    };
+    if (overBrowserTor) delete init.targetAddressSpace;
+    let res: Response;
+    try {
+      res = await fetch(req.url, init);
+    } catch (e) {
+      if (req.signal?.aborted) throw e;
+      if (overBrowserTor) throw new Error(`Request through the browser's Tor failed: ${(e as Error).message} (the node must allow cross-origin requests)`);
+      throw new Error(explainDirectFailure(req.url, e));
+    }
     const out: Record<string, string> = {};
     res.headers.forEach((v, k) => {
       out[k] = v;

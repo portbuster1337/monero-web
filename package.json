@@ -6,7 +6,6 @@
   "dependencies": {
     "monero-ts": "^0.11.22",
     "preact": "^10.29.8",
-    "socks-proxy-agent": "^8.0.5",
     "tor-js": "^0.4.4",
     "uqr": "^0.1.3",
     "ws": "^8.22.2"
@@ -16,14 +15,16 @@
     "puppeteer-core": "^24.43.1",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "@types/node": "^20.6.0"
+    "@types/node": "^20.6.0",
+    "socks-proxy-agent": "^8.0.5"
   },
-  "description": "Privacy-focused Monero web wallet that only talks to the network over Tor",
+  "description": "Privacy-focused Monero web wallet: runs entirely in the browser and only talks to the network over Tor",
   "license": "MIT",
   "scripts": {
     "dev": "node scripts/copy-assets.mjs && vite",
     "build": "node scripts/copy-assets.mjs && vite build",
-    "start": "node server/index.mjs",
+    "start": "vite preview --port 8787",
+    "bridge": "node server/index.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "test": "node --test \"test/unit/*.test.ts\"",
     "postinstall": "node scripts/copy-assets.mjs"

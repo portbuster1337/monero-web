@@ -1,17 +1,13 @@
 // In-browser Tor client (Arti compiled to WebAssembly, via tor-js).
 //
-// The browser itself builds Tor circuits and talks end-to-end encrypted to
-// .onion nodes. The chosen "Tor relay" (a WebSocket bridge or a tor-js KPS
-// gateway) only carries encrypted Tor cells to the first Tor relay.
+// The page itself builds Tor circuits and talks end-to-end encrypted to
+// .onion nodes. The relay entry points (tor-js gateways / WebSocket bridges)
+// only carry encrypted Tor cells to the first Tor relay.
 
 import { TorClient, Log, storage as torStorage } from 'tor-js/wasm-file';
 import type { ArtiSocketProvider, TorStorage } from 'tor-js/wasm-file';
-import { WsBridgeSocketProvider } from './wsBridge.ts';
-
-export type TorEntry =
-  | { kind: 'bridge'; url: string }      // ws(s):// WebSocket bridge ("Tor relay")
-  | { kind: 'gateway'; address: string } // tor-js KPS gateway "ip:port:certhash"
-  | { kind: 'direct' };                  // Node.js only (tests): direct TCP to relays
+import { RelayPool, type RelayEntry } from './relays.ts';
+import { anySignal, timeoutSignal } from './signals.ts';
 
 export type TorState = 'idle' | 'starting' | 'ready' | 'error' | 'closed';
 
@@ -21,6 +17,8 @@ export interface TorStatus {
   startedAt?: number;
   readyAt?: number;
   error?: string;
+  /** the relay entry point currently in use */
+  via?: string;
 }
 
 export interface TorFetchInit {
@@ -52,6 +50,7 @@ export class TorConnectError extends Error {
 }
 
 const PROGRESS_PATTERNS: [RegExp, string][] = [
+  [/Fast bootstrap: fetching/i, 'Downloading the Tor directory…'],
   [/Downloading certificates/i, 'Downloading Tor directory certificates…'],
   [/Downloading microdescriptors/i, 'Downloading Tor relay descriptors…'],
   [/Downloading a consensus|consensus/i, 'Fetching the Tor network consensus…'],
@@ -59,18 +58,20 @@ const PROGRESS_PATTERNS: [RegExp, string][] = [
   [/Bootstrap complete/i, 'Connected to the Tor network'],
 ];
 
+const STICKY_KEY = 'xtw-relay-sticky';
+
 export class TorTransport {
-  readonly entry: TorEntry;
+  readonly entries: RelayEntry[];
   #client: TorClient | null = null;
-  #provider: WsBridgeSocketProvider | null = null;
+  #pool: RelayPool | null = null;
   #status: TorStatus = { state: 'idle', message: 'Not started' };
   #listeners = new Set<(s: TorStatus) => void>();
   #ready: Promise<void> | null = null;
   #storage: TorStorage | undefined;
   readonly logs: string[] = [];
 
-  constructor(entry: TorEntry, opts: { storage?: TorStorage } = {}) {
-    this.entry = entry;
+  constructor(entries: RelayEntry[], opts: { storage?: TorStorage } = {}) {
+    this.entries = entries;
     this.#storage = opts.storage;
   }
 
@@ -107,11 +108,21 @@ export class TorTransport {
     this.#set({ state: 'starting', message: 'Starting Tor…', startedAt: Date.now(), error: undefined });
     const log = new Log({ rawLog: (level, ...args) => this.#log(level, args) });
     const options: ConstructorParameters<typeof TorClient>[0] = { log, logLevel: 'info' };
-    if (this.entry.kind === 'bridge') {
-      this.#provider = new WsBridgeSocketProvider(this.entry.url);
-      options.socketProvider = this.#provider as unknown as ArtiSocketProvider;
-    } else if (this.entry.kind === 'gateway') {
-      options.gateway = this.entry.address;
+    const direct = this.entries.length === 1 && this.entries[0].kind === 'direct';
+    if (!direct) {
+      let preferred: string | undefined;
+      try {
+        preferred = globalThis.localStorage?.getItem(STICKY_KEY) ?? undefined;
+      } catch { /* no storage */ }
+      const pool = new RelayPool(this.entries.filter((e) => e.kind !== 'direct'), { log, preferred });
+      pool.onChange = (short) => {
+        this.#set({ via: short });
+        try {
+          if (pool.current) globalThis.localStorage?.setItem(STICKY_KEY, pool.current);
+        } catch { /* no storage */ }
+      };
+      this.#pool = pool;
+      options.socketProvider = pool as unknown as ArtiSocketProvider;
     }
     options.storage = this.#storage ?? (typeof indexedDB !== 'undefined'
       ? torStorage.addLocking(new torStorage.IndexedDBStorage('xtw-tor'), 'xtw-tor')
@@ -137,8 +148,8 @@ export class TorTransport {
     await this.start();
     const client = this.#client;
     if (!client) throw new Error('Tor is not running');
-    const timeout = AbortSignal.timeout(init.timeoutMs ?? 120_000);
-    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    const timeout = timeoutSignal(init.timeoutMs ?? 120_000);
+    const signal = anySignal([init.signal, timeout]);
     let res: Response;
     try {
       res = await client.fetch(url, {
@@ -164,9 +175,9 @@ export class TorTransport {
 
   close(): void {
     this.#client?.close();
-    this.#provider?.close();
+    this.#pool?.close();
     this.#client = null;
-    this.#provider = null;
+    this.#pool = null;
     this.#ready = null;
     this.#set({ state: 'closed', message: 'Tor stopped' });
   }

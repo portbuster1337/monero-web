@@ -1,26 +1,27 @@
 #!/usr/bin/env node
-// Companion server for the wallet web client.
+// Optional Tor relay bridge for people who want to run their own relay entry
+// point. Neither users nor the wallet need it: the wallet is a static site
+// (GitHub Pages works) that does everything in the browser and reaches the
+// Tor network through public relays.
 //
-//  * serves the built web app with strict security headers
-//  * /tor        WebSocket <-> TCP bridge to Tor relays for the in-browser Tor
-//                client. Only Tor relay addresses can be dialed and the bridge
-//                only ever sees TLS-encrypted Tor link traffic.
-//  * /api/proxy  optional: forward node RPC through a local Tor daemon (SOCKS5)
-//  * /api/local  optional: reach a node on this machine or the LAN (direct,
-//                private addresses only)
+// What it does:
+//  * /tor  WebSocket <-> TCP to Tor relays, for the Tor client running inside
+//          the wallet page. Only Tor relay addresses can be dialed and the
+//          bridge only ever sees TLS-encrypted Tor link traffic: it learns
+//          the user's IP address (like a Tor guard), nothing else.
+//  * optionally serves a built copy of the wallet (with security headers) and
+//    a /relays.json that points that copy at this bridge.
 
 import http from 'node:http';
-import https from 'node:https';
 import net from 'node:net';
-import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { SocksProxyAgent } from 'socks-proxy-agent';
-import { RelayAllowlist, isNonPublicIp } from './relays.mjs';
+import { RelayAllowlist } from './relays.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// relays.json is only served when this bridge also hosts the wallet
 const VERSION = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version;
 
 // ---------------------------------------------------------------- options --
@@ -30,7 +31,6 @@ function parseArgs(argv) {
     host: process.env.XTW_HOST || '127.0.0.1',
     port: Number(process.env.XTW_PORT || 8787),
     dist: path.join(HERE, '..', 'dist'),
-    socks: process.env.XTW_SOCKS || 'auto',
     public: false,
     allowOrigins: [],
     allowHosts: [],
@@ -48,8 +48,6 @@ function parseArgs(argv) {
     if (a === '--host') opts.host = next();
     else if (a === '--port') opts.port = Number(next());
     else if (a === '--dist') opts.dist = path.resolve(next());
-    else if (a === '--socks') opts.socks = next();
-    else if (a === '--no-socks') opts.socks = 'off';
     else if (a === '--public') opts.public = true;
     else if (a === '--allow-origin') opts.allowOrigins.push(next());
     else if (a === '--allow-host') opts.allowHosts.push(next().toLowerCase());
@@ -61,12 +59,9 @@ function parseArgs(argv) {
 
   --host <ip>            listen address (default 127.0.0.1)
   --port <n>             listen port (default 8787)
-  --dist <dir>           built web app directory (default ./dist)
-  --socks <host:port>    local Tor SOCKS5 proxy for "System Tor" mode (default: auto-detect 9050/9150)
-  --no-socks             disable the System Tor mode
-  --public               relay-only mode for hosting a public Tor bridge: disables the
-                         SOCKS and local-node proxies and accepts bridge clients from any
-                         web origin (restrict with --allow-origin)
+  --dist <dir>           built wallet to serve as well (default ./dist, if present)
+  --public               public mode (e.g. behind a TLS reverse proxy): accept bridge
+                         clients from any web origin (restrict with --allow-origin)
   --allow-origin <url>   web origin allowed to use the bridge (repeatable, or "*")
   --allow-host <host>    extra Host header value accepted (e.g. a LAN name you serve on)
   --connect-src <src>    extra CSP connect-src source (e.g. wss://bridge.example)
@@ -154,22 +149,6 @@ function send(res, req, status, body, type = 'text/plain; charset=utf-8', extra 
   res.end(body);
 }
 
-function readBody(req, limit = 4 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > limit) {
-        reject(new Error('request body too large'));
-        req.destroy();
-      } else chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
-}
-
 // ------------------------------------------------------- static web app --
 
 function serveStatic(req, res) {
@@ -197,147 +176,6 @@ function serveStatic(req, res) {
   });
   if (req.method === 'HEAD') return res.end();
   fs.createReadStream(file).pipe(res);
-}
-
-// ---------------------------------------------------- System Tor (SOCKS) --
-
-let socksAddr = null; // "host:port" once a reachable SOCKS proxy is known
-
-function tcpReachable(hostPort, timeoutMs = 1500) {
-  const i = hostPort.lastIndexOf(':');
-  const host = hostPort.slice(0, i).replace(/^\[|\]$/g, '');
-  const port = Number(hostPort.slice(i + 1));
-  return new Promise((resolve) => {
-    const s = net.connect({ host, port });
-    const done = (ok) => {
-      s.destroy();
-      resolve(ok);
-    };
-    s.setTimeout(timeoutMs, () => done(false));
-    s.once('connect', () => done(true));
-    s.once('error', () => done(false));
-  });
-}
-
-async function detectSocks() {
-  if (opts.public || opts.socks === 'off') return null;
-  const candidates = opts.socks === 'auto' ? ['127.0.0.1:9050', '127.0.0.1:9150'] : [opts.socks];
-  for (const c of candidates) if (await tcpReachable(c)) return c;
-  return null;
-}
-
-const socksAgents = new Map(); // isolation key -> agent (Tor isolates circuits per SOCKS credentials)
-
-function socksAgentFor(isolation) {
-  const key = isolation || 'default';
-  let agent = socksAgents.get(key);
-  if (!agent) {
-    if (socksAgents.size > 64) {
-      const oldest = socksAgents.keys().next().value;
-      socksAgents.get(oldest)?.destroy?.();
-      socksAgents.delete(oldest);
-    }
-    const user = encodeURIComponent(key.slice(0, 200));
-    agent = new SocksProxyAgent(`socks5h://${user}:x@${socksAddr}`, { timeout: 120_000 });
-    socksAgents.set(key, agent);
-  }
-  return agent;
-}
-
-// ------------------------------------------------------ outgoing requests --
-
-function classifyHost(hostname) {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (h.endsWith('.onion')) return 'onion';
-  if (h.endsWith('.i2p')) return 'i2p';
-  if (net.isIP(h)) return isNonPublicIp(h) ? 'private' : 'public';
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
-    h.endsWith('.home.arpa') || h.endsWith('.internal') || !h.includes('.')) return 'private';
-  return 'public';
-}
-
-function doRequest(target, { method, body, agent, headers = {}, rejectUnauthorized = true, timeoutMs = 180_000 }) {
-  const lib = target.protocol === 'https:' ? https : http;
-  return new Promise((resolve, reject) => {
-    const req = lib.request(target, {
-      method,
-      agent,
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'monero-wallet', ...headers, ...(body?.length ? { 'Content-Length': body.length } : {}) },
-      rejectUnauthorized,
-      timeout: timeoutMs,
-    }, (res) => {
-      const chunks = [];
-      let size = 0;
-      res.on('data', (c) => {
-        size += c.length;
-        if (size > 256 * 1024 * 1024) {
-          req.destroy(new Error('response too large'));
-        } else chunks.push(c);
-      });
-      res.on('end', () => resolve({ status: res.statusCode, statusText: res.statusMessage, headers: res.headers, body: Buffer.concat(chunks) }));
-      res.on('error', reject);
-    });
-    req.on('timeout', () => req.destroy(new Error('request timed out')));
-    req.on('error', reject);
-    if (body?.length) req.write(body);
-    req.end();
-  });
-}
-
-const FORWARDED_REQ_HEADERS = ['authorization'];
-const FORWARDED_RES_HEADERS = ['content-type', 'www-authenticate'];
-
-async function handleForward(req, res, mode) {
-  if (req.method !== 'POST') return send(res, req, 405, 'method not allowed');
-  if (!hostAllowed(req.headers.host) || !sameOrigin(req) || req.headers['x-xtw'] !== '1') {
-    return send(res, req, 403, 'forbidden');
-  }
-  let target;
-  try {
-    target = new URL(String(req.headers['x-target'] || ''));
-    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new Error();
-  } catch {
-    return send(res, req, 400, 'bad x-target');
-  }
-  const kind = classifyHost(target.hostname);
-  const method = String(req.headers['x-method'] || 'POST').toUpperCase();
-  if (!['GET', 'POST'].includes(method)) return send(res, req, 400, 'bad method');
-  const headers = {};
-  for (const h of FORWARDED_REQ_HEADERS) if (req.headers[h]) headers[h] = req.headers[h];
-
-  let agent;
-  let rejectUnauthorized = true;
-  if (mode === 'tor') {
-    if (!socksAddr) return send(res, req, 503, 'no Tor SOCKS proxy available');
-    if (kind === 'private' || kind === 'i2p') return send(res, req, 400, `refusing to send ${kind} address over Tor`);
-    agent = socksAgentFor(String(req.headers['x-isolation'] || ''));
-  } else {
-    if (kind !== 'private') return send(res, req, 400, 'local proxy only reaches local/LAN addresses');
-    // Resolve here and verify every address is private, so a DNS name can't
-    // be used to make a direct (non-Tor) connection to the internet.
-    const host = target.hostname.replace(/^\[|\]$/g, '');
-    let addrs;
-    try {
-      addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
-    } catch (e) {
-      return send(res, req, 502, `cannot resolve ${host}: ${e.code || e.message}`);
-    }
-    if (!addrs.length || addrs.some((a) => !isNonPublicIp(a.address))) {
-      return send(res, req, 400, 'local proxy only reaches private addresses');
-    }
-    rejectUnauthorized = req.headers['x-allow-self-signed'] !== '1';
-  }
-
-  try {
-    const body = await readBody(req);
-    const r = await doRequest(target, { method, body, agent, headers, rejectUnauthorized });
-    const out = { ...securityHeaders(req), 'Cache-Control': 'no-store', 'X-Upstream-Status': String(r.status), 'X-Upstream-Status-Text': encodeURIComponent(r.statusText || '') };
-    for (const h of FORWARDED_RES_HEADERS) if (r.headers[h]) out[`X-Upstream-${h}`] = String(r.headers[h]);
-    res.writeHead(200, { ...out, 'Content-Type': 'application/octet-stream' });
-    res.end(r.body);
-  } catch (e) {
-    send(res, req, 502, `upstream error: ${e.code || e.message}`);
-  }
 }
 
 // ----------------------------------------------------------- Tor bridge --
@@ -416,20 +254,10 @@ function handleBridge(ws, req, target) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/api/info') {
-    if (!hostAllowed(req.headers.host)) return send(res, req, 403, 'forbidden');
-    return send(res, req, 200, JSON.stringify({
-      app: 'xmr-tor-wallet',
-      version: VERSION,
-      bridge: true,
-      systemTor: !!socksAddr,
-      localNodes: !opts.public,
-      relayList: { ready: relays.ready, size: relays.addrs.size, source: relays.source, updatedAt: relays.updatedAt },
-    }), 'application/json; charset=utf-8');
+  if (url.pathname === '/relays.json') {
+    // tell the wallet to use this server's bridge first
+    return send(res, req, 200, JSON.stringify({ relays: ['{ws}://{host}/tor'], bridge: { version: VERSION, relays: relays.addrs.size, source: relays.source } }), 'application/json; charset=utf-8');
   }
-  if (url.pathname === '/api/proxy' && !opts.public) return handleForward(req, res, 'tor');
-  if (url.pathname === '/api/local' && !opts.public) return handleForward(req, res, 'local');
-  if (url.pathname.startsWith('/api/')) return send(res, req, 404, 'not found');
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, req, 405, 'method not allowed');
   if (opts.public && !fs.existsSync(path.join(opts.dist, 'index.html'))) return send(res, req, 200, 'Tor bridge for xmr-tor-wallet');
   if (!hostAllowed(req.headers.host)) return send(res, req, 403, 'forbidden (unexpected Host header; see --allow-host)');
@@ -454,18 +282,11 @@ server.on('upgrade', (req, socket, head) => {
 
 async function main() {
   relays.start().catch((e) => log.warn(`[relays] ${e.message}`));
-  socksAddr = await detectSocks();
   server.listen(opts.port, opts.host, () => {
     const shown = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
     log.info(`xmr-tor-wallet ${VERSION} listening on http://${shown}:${opts.port}`);
-    log.info(`  Tor bridge: ws://${shown}:${opts.port}/tor${opts.public ? ' (public relay mode)' : ''}`);
-    log.info(`  System Tor (SOCKS): ${socksAddr || 'not available'}`);
-    if (!opts.public) log.info('  Local/LAN node proxy: enabled (private addresses only)');
+    log.info(`  Tor relay bridge: ws://${shown}:${opts.port}/tor${opts.public ? ' (public: any web origin)' : ' (this origin only)'}`);
   });
-  // re-detect a Tor daemon that is started later
-  setInterval(async () => {
-    if (!socksAddr) socksAddr = await detectSocks();
-  }, 30_000).unref();
 }
 
 main();

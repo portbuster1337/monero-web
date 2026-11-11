@@ -6,7 +6,7 @@
 // earlier run is unlocked instead of restored again.
 import fs from 'node:fs';
 import path from 'node:path';
-import puppeteer from 'puppeteer-core';
+import { launch, trackRequests } from './launch.mjs';
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => {
   if (a.startsWith('--')) acc.push([a.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : 'true']);
@@ -16,11 +16,11 @@ const WALLET = args.wallet || 'B';
 const SEND_TO = args['send-to'];
 const AMOUNT = args.amount || '0.01';
 const TIMEOUT = Number(args['timeout-min'] || 40) * 60_000;
-const APP = args.url || 'http://127.0.0.1:8787/';
+const APP = args.url || 'http://127.0.0.1:8820/';
+const BROWSER = args.browser || 'chrome';
 const PASSWORD = 'e2e-password-123';
 const OUT = args.out || '/tmp/opencode/e2e';
-const CHROME = process.env.CHROME || '/tmp/opencode/chrome-headless-shell-linux64/chrome-headless-shell';
-const PROFILE = args.profile || '/tmp/opencode/e2e-profile';
+const PROFILE = args.profile || `/tmp/opencode/e2e-profile-${BROWSER}`;
 
 fs.mkdirSync(OUT, { recursive: true });
 const wallets = fs.existsSync(".test-wallets/stagenet.json") ? JSON.parse(fs.readFileSync(".test-wallets/stagenet.json", "utf8")) : {};
@@ -34,36 +34,33 @@ const screenshot = async (page, name) => {
   log('screenshot', file);
 };
 
-const browser = await puppeteer.launch({
-  executablePath: CHROME,
-  headless: true,
-  userDataDir: PROFILE,
-  args: ['--no-sandbox', '--window-size=1100,900'],
-  defaultViewport: { width: 1100, height: 900 },
+// --tor-browser-sim: Firefox configured like Tor Browser (WebRTC disabled, all
+// traffic through Tor's SOCKS port, .onion resolved by Tor). Needs a Tor
+// daemon on 127.0.0.1:9050 standing in for Tor Browser's built-in Tor.
+const TOR_BROWSER_PREFS = {
+  'media.peerconnection.enabled': false,
+  'network.proxy.type': 1,
+  'network.proxy.socks': '127.0.0.1',
+  'network.proxy.socks_port': 9050,
+  'network.proxy.socks_version': 5,
+  'network.proxy.socks_remote_dns': true,
+  'network.dns.blockDotOnion': false,
+  'dom.securecontext.allowlist_onions': true, // as in Tor Browser: .onion counts as a secure origin
+};
+const browser = await launch({
+  browser: BROWSER,
+  profile: PROFILE,
+  insecureCerts: APP.startsWith('https://127.0.0.1'),
+  firefoxPrefs: args['tor-browser-sim'] ? TOR_BROWSER_PREFS : {},
 });
 const page = await browser.newPage();
 const origin = new URL(APP).origin;
-const external = [];
-const httpOrigins = new Map();
-const wsTargets = new Set();
 page.on('console', (m) => {
   const t = m.text();
   if (m.type() === 'error' || /error|fail/i.test(t)) log('console.' + m.type() + ':', t.slice(0, 300));
 });
 page.on('pageerror', (e) => log('pageerror:', e.message));
-page.on('request', (r) => {
-  const u = new URL(r.url());
-  if (u.protocol === 'data:' || u.protocol === 'blob:') return;
-  httpOrigins.set(u.origin, (httpOrigins.get(u.origin) || 0) + 1);
-  if (u.origin !== origin) external.push(r.url());
-});
-const cdp = await page.createCDPSession();
-await cdp.send('Network.enable');
-cdp.on('Network.webSocketCreated', ({ url }) => {
-  const u = new URL(url);
-  wsTargets.add(`${u.origin}${u.pathname}`);
-  if (`${u.protocol}//${u.host}` !== origin.replace(/^http/, 'ws')) external.push(url);
-});
+const httpOrigins = trackRequests(page);
 
 const state = () => page.evaluate(() => {
   const s = window.__xtw?.state;
@@ -71,7 +68,7 @@ const state = () => page.evaluate(() => {
   return {
     phase: s.phase, tor: s.tor.state, torMsg: s.tor.message, conn: s.conn.status, connMsg: s.conn.message,
     node: s.conn.node?.url, verify: s.conn.verify ? { ok: s.conn.verify.ok, reason: s.conn.verify.reason, height: s.conn.verify.height } : null,
-    sync: { ...s.sync }, balance: String(s.balance), unlocked: String(s.unlocked), txs: s.txs.length,
+    sync: { ...s.sync }, balance: String(s.balance), unlocked: String(s.unlocked), txs: s.txs.length, relay: s.tor.via,
     activity: window.__xtw.activity.reduce((a, e) => ((a[e.via] = (a[e.via] || 0) + 1), a), {}),
   };
 });
@@ -207,9 +204,10 @@ try {
   log('final state:', JSON.stringify(s));
   const broadcasts = await page.evaluate(() => window.__xtw.activity.filter((a) => /send_?raw_?transaction/.test(a.path)).map((a) => `${a.via} -> ${a.host} ${a.path} ${a.status ?? a.error}`));
   log('broadcast requests:', JSON.stringify(broadcasts));
-  log('HTTP origins contacted by the browser:', JSON.stringify(Object.fromEntries(httpOrigins)));
-  log('WebSocket endpoints opened:', JSON.stringify([...wsTargets]));
-  log(external.length ? `EXTERNAL REQUESTS: ${external.length} ${external.slice(0, 5).join(' ')}` : 'No request left the browser except to the companion (Tor bridge).');
+  log('browser:', await page.evaluate(() => navigator.userAgent));
+  log('HTTP(S) origins contacted by the browser:', JSON.stringify(Object.fromEntries(httpOrigins)));
+  const external = [...httpOrigins.keys()].filter((o) => o !== origin);
+  log(external.length ? `EXTERNAL ORIGINS: ${external.join(' ')}` : `No HTTP request left the browser except to the site itself (${origin}); Tor traffic went through ${s.relay}.`);
 } catch (e) {
   log('E2E FAILED:', e.message);
   await screenshot(page, 'failure').catch(() => {});

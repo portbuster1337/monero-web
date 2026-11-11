@@ -5,7 +5,8 @@ import puppeteer from 'puppeteer-core';
 const browser = await puppeteer.launch({
   executablePath: '/tmp/opencode/chrome-headless-shell-linux64/chrome-headless-shell',
   headless: true,
-  args: ['--no-sandbox'],
+  acceptInsecureCerts: true,
+  args: ['--no-sandbox', '--ignore-certificate-errors'],
   userDataDir: process.argv[2] || '/tmp/opencode/e2e-profile',
 });
 const page = await browser.newPage();
@@ -14,7 +15,7 @@ page.on('console', (m) => {
   if (!t.includes('WebSocket connection')) console.log('console.' + m.type() + ':', t.slice(0, 400));
 });
 page.on('pageerror', (e) => console.log('pageerror:', e.message));
-await page.goto('http://127.0.0.1:8787/', { waitUntil: 'domcontentloaded' });
+await page.goto(process.env.XTW_URL || 'https://127.0.0.1:8443/xmr-tor-wallet/', { waitUntil: 'domcontentloaded' });
 await new Promise((r) => setTimeout(r, 3000));
 const out = await page.evaluate(async () => {
   const c = window.__xtw;
