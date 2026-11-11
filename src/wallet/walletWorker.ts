@@ -49,10 +49,10 @@ export class WalletWorker {
   constructor(router: NetRouter, workerUrl = './wallet.worker.js', opts: { prefetch?: boolean } = {}) {
     this.#router = router;
     this.prefetch = new ScanPrefetcher({
-      post: (origin, path, body, slot) => this.#prefetchRequest(`${origin}${path}`, body, slot, `scan prefetch ${path}`),
+      post: (origin, path, body) => this.#prefetchRequest(`${origin}${path}`, body, `scan prefetch ${path}`),
       blockHash: async (origin, height) => {
         const body = JSON.stringify({ jsonrpc: '2.0', id: '0', method: 'on_get_block_hash', params: [height] });
-        const res = await this.#prefetchRequest(`${origin}/json_rpc`, body, 0, 'scan prefetch block hash');
+        const res = await this.#prefetchRequest(`${origin}/json_rpc`, body, 'scan prefetch block hash');
         const hash = parseHex32(JSON.parse(new TextDecoder().decode(res.body))?.result);
         if (!hash) throw new Error('bad block hash');
         return hash;
@@ -98,10 +98,10 @@ export class WalletWorker {
     try {
       const path = new URL(m.uri).pathname;
       this.#auth = { username: m.username || undefined, password: m.password || undefined };
-      const forward = () => this.#router.request({
+      const forward = (body?: Uint8Array) => this.#router.request({
         url: m.uri,
         method: m.method,
-        body: m.body,
+        body: body ?? m.body,
         username: m.username || undefined,
         password: m.password || undefined,
         timeoutMs: path.endsWith('.bin') ? 300_000 : 120_000,
@@ -131,25 +131,14 @@ export class WalletWorker {
     for (const ac of this.#inflight.values()) ac.abort();
   }
 
-  /** Prefetches go to wallet2's node like its own requests; slot 1 uses a second circuit. */
-  async #prefetchRequest(url: string, body: Uint8Array | string, slot: number, purpose: string): Promise<RawResponse> {
+  /** Prefetches go to wallet2's node over the same circuit as its own requests. */
+  async #prefetchRequest(url: string, body: Uint8Array | string, purpose: string): Promise<RawResponse> {
     if (this.#offline) throw new Error('Wallet closed');
     const ac = new AbortController();
     const id = -(++this.#prefetchSeq);
     this.#inflight.set(id, ac);
     try {
-      const u = new URL(url);
-      const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
-      return await this.#router.request({
-        url,
-        method: 'POST',
-        body,
-        ...this.#auth,
-        isolation: slot ? this.#router.isolationFor(u.hostname, port, 'prefetch') : undefined,
-        timeoutMs: 300_000,
-        signal: ac.signal,
-        purpose,
-      });
+      return await this.#router.request({ url, method: 'POST', body, ...this.#auth, timeoutMs: 300_000, signal: ac.signal, purpose });
     } finally {
       this.#inflight.delete(id);
     }

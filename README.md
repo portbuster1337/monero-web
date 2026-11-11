@@ -119,16 +119,18 @@ requests. A `wss://` bridge relay also works there.
 
 ## Fast scans over Tor
 
-wallet2 asks its node for block hashes and blocks strictly one request at a
-time, and every round trip over Tor is slow. Its next request is predictable,
-though: it always continues from a block of the previous answer. The scan
-prefetcher (`src/wallet/scanPrefetch.ts`) asks the **same node** for the next
-few batches in parallel while wallet2 is busy, and hands wallet2 the answer
-when it asks. A prefetched answer is used only if it was made for exactly the
-request wallet2 sends (same starting block, same options; the answer itself
-proves the block is on the node's chain); anything else — a reorg, another
-node, an error — just sends wallet2's own request. The node sees the block
-ranges it would see anyway.
+wallet2 downloads blocks one batch at a time and asks for the next batch only
+after it has parsed and scanned the last one, so the network sits idle while
+it works, and over Tor a single download is slow anyway (a few at once move
+2–3× more data). Its next requests are predictable, though: it always
+continues from the last block of the previous answer. The scan prefetcher
+(`src/wallet/scanPrefetch.ts`) downloads the next few batches from the **same
+node**, in parallel, while wallet2 works, and hands them over when wallet2
+asks. A prefetched answer
+is used only if it was made for exactly the request wallet2 sends (same
+starting block, same options; the answer itself proves the block is on the
+node's chain); anything else — a reorg, another node, an error — just sends
+wallet2's own request. The node sees the block ranges it would see anyway.
 
 Long scans are saved every 2 minutes, so locking, switching wallets or closing
 the tab mid-scan loses little work.
@@ -204,9 +206,8 @@ inflating fees) and helpers.
 ## Notes
 
 - The first sync of a **stagenet** wallet downloads ~1.7M block hashes from the
-  last stagenet checkpoint (wallet2 behavior); the prefetcher fetches them in
-  parallel, but it still takes a few minutes over Tor. Mainnet has recent
-  checkpoints, so new wallets start scanning almost at once.
+  last stagenet checkpoint (wallet2 behavior): several minutes over Tor.
+  Mainnet has recent checkpoints, so new wallets start scanning almost at once.
 - The page must be a secure context (https, `http://localhost`, or `.onion`).
 - The default relay is a public tor-js gateway its operators describe as a
   demo; for anything serious add more relays (your own bridge, or relays.json).

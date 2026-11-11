@@ -54,6 +54,10 @@ const fill = async (selector, value) => {
   await page.$eval(selector, (el) => { el.value = ''; });
   await page.type(selector, value);
 };
+const pick = async (id) => {
+  await page.waitForSelector('[data-testid="theme-select"]', { visible: true });
+  await page.select('[data-testid="theme-select"]', id);
+};
 const theme = () => page.evaluate(() => ({ theme: document.documentElement.dataset.theme, bg: getComputedStyle(document.body).backgroundColor }));
 
 async function restore(letter) {
@@ -88,21 +92,21 @@ try {
   // ---- themes on the welcome screen
   const seen = {};
   for (const id of ['light', 'dark', 'midnight', 'sepia']) {
-    await page.select('[data-testid="theme-select"]', id);
+    await pick(id);
     seen[id] = await theme();
     await screenshot(`welcome-${id}`);
   }
   log('themes:', JSON.stringify(seen));
   check(Object.entries(seen).every(([id, t]) => t.theme === id), 'each theme choice is applied to the page');
   check(new Set(Object.values(seen).map((t) => t.bg)).size === 4, 'the four themes have four different backgrounds');
-  await page.select('[data-testid="theme-select"]', 'sepia');
+  await pick('sepia');
   await page.reload({ waitUntil: 'domcontentloaded' });
   const early = await page.evaluate(() => document.documentElement.dataset.theme);
   check(early === 'sepia', `the chosen theme is kept after a reload (data-theme=${early})`);
-  await page.select('[data-testid="theme-select"]', 'system');
+  await pick('system');
   const sys = await theme();
   check(sys.theme === 'dark' || sys.theme === 'light', `"System" follows the device (${sys.theme})`);
-  await page.select('[data-testid="theme-select"]', 'dark');
+  await pick('dark');
 
   // ---- two wallets with their own passwords
   await waitFor((s) => s.phase === 'welcome', 'welcome', 60_000);

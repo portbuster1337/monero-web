@@ -1,11 +1,16 @@
 // Faster blockchain scans over Tor.
 //
-// wallet2 asks its node for block hashes (/gethashes.bin) and blocks
-// (/getblocks.bin) strictly one request at a time, and over Tor every round
-// trip is slow. Its next request is predictable, though: it continues from a
-// known block of the previous answer. The prefetcher asks the same node for
-// the next few batches in parallel while wallet2 is busy, and hands wallet2
-// the answer when it asks.
+// wallet2 downloads blocks (/getblocks.bin) one batch at a time and only asks
+// for the next batch after it has parsed and scanned the last one: the
+// network sits idle while it works, and over Tor a single download is slow
+// anyway. Its next requests are predictable, though: it continues from the
+// last block of the previous answer. The prefetcher downloads the next few
+// batches from the same node, in parallel, while wallet2 works, and hands
+// them over when wallet2 asks.
+//
+// (Block *hash* downloads, wallet2's first step for a restored wallet, are not
+// prefetched: wallet2 does almost no work between them, and in measurements
+// prefetching them was not faster.)
 //
 // Safety: wallet2 only ever receives its node's genuine answers to
 // equivalent requests. A prefetched answer is used only if the request it was
@@ -19,68 +24,39 @@ import { T, decode, decodeShallow, encode, getBlob, getNum, getString, arrayLeng
 import type { RawResponse } from '../net/tor.ts';
 
 export interface PrefetchIO {
-  /** POST a binary RPC request to the node. `slot` 1 may use a second Tor circuit. */
-  post(origin: string, path: string, body: Uint8Array, slot: number): Promise<RawResponse>;
+  /** POST a binary RPC request to the node (over wallet2's own circuit). */
+  post(origin: string, path: string, body: Uint8Array): Promise<RawResponse>;
   /** Hash of the main-chain block at a height (JSON-RPC on_getblockhash). */
   blockHash(origin: string, height: number): Promise<Uint8Array>;
 }
 
-type Kind = 'hashes' | 'blocks';
-
-/** hashes per /gethashes.bin answer (BLOCKS_IDS_SYNCHRONIZING_DEFAULT_COUNT) */
-export const HASH_BATCH = 10000;
+const PATH = '/getblocks.bin';
 /**
- * Blocks per prefetched /getblocks.bin answer (a few MB on mainnet). wallet2's
- * own requests get up to 1000 blocks or 20000 transactions (~11 MB); smaller
- * batches let several be in flight while wallet2 processes the last one.
+ * Blocks per prefetched answer (~4 MB on mainnet). wallet2's own requests get
+ * up to 1000 blocks or 20000 transactions (~11 MB); smaller batches arrive
+ * sooner, so the next one is ready while wallet2 still works.
  */
 export const BLOCKS_BATCH = 200;
-/** wallet2 pulls this many hash batches per refresh call (MAX_HASH_PULLS_PER_REFRESH) */
-const HASH_PULLS_PER_REFRESH = 3;
-const AHEAD: Record<Kind, number> = { hashes: 4, blocks: 4 };
-const PATH: Record<Kind, string> = { hashes: '/gethashes.bin', blocks: '/getblocks.bin' };
 /** prefetched answers nobody asked for are dropped after this */
 const STALE_MS = 3 * 60_000;
-/** don't wait longer than this for a prefetch that is still running */
-const WAIT_MS = 60_000;
 /**
- * Prefetch requests in flight at once. monerod accepts only 3 RPC connections
- * per public IP by default (a clearnet node sees one Tor exit): wallet2's own
- * request plus 2 prefetches stay within that. An onion node sees all
- * connections come from its local Tor, which gets 25.
+ * Batches in flight at once. Over Tor a single download is slow (each stream
+ * has a small flow-control window), several on one circuit are 2-3x faster.
+ * monerod accepts only 3 RPC connections per public IP by default, and a
+ * clearnet node sees one Tor exit: wallet2's own request plus 2 prefetches.
+ * An onion node sees all connections come from its local Tor, which gets 25.
  */
 function parallel(origin: string): number {
   return /\.onion(:\d+)?$/.test(origin) ? 3 : 2;
 }
-
-/** wallet2 rounds its chain history down to this during its first refresh (FIRST_REFRESH_GRANULARITY) */
-const GRANULARITY = 1024;
-
-/**
- * Where wallet2's next request starts after an answer ending at `end`.
- * Blocks: from the last block (pull_and_parse_next_blocks). Hashes: within a
- * refresh call from the 3rd-last hash (fast_refresh); the first pull of the
- * next refresh call from the last hash it stored, rounded down to
- * GRANULARITY until its first refresh is done.
- */
-function nextStart(kind: Kind, end: number, pull: number, granular: boolean): number {
-  if (kind === 'blocks') return end - 1;
-  if (pull > 0 && pull < HASH_PULLS_PER_REFRESH) return end - 3;
-  return granular ? Math.floor(end / GRANULARITY) * GRANULARITY - 1 : end - 1;
-}
+/** don't wait longer than this for a prefetch that is still running */
+const WAIT_MS = 60_000;
 
 interface Ahead {
   /** requestKey() of the request sent for this batch (null if it could not be made) */
   key: Promise<string | null>;
   res: Promise<RawResponse | null>;
   at: number;
-}
-
-interface LastAnswer {
-  start: number;
-  n: number;
-  /** hash batches only: the answer's hashes */
-  hashes?: Uint8Array;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -114,13 +90,17 @@ const u64 = (v: number) => ({ type: T.U64, value: BigInt(v) });
 /**
  * The request for the batch that continues from block `top`: wallet2's own
  * request with a chain history of just that block (plus genesis, which the
- * node requires), without pool data, and for blocks at most BLOCKS_BATCH.
+ * node requires), without pool data, for at most BLOCKS_BATCH blocks.
  */
-export function batchRequest(kind: Kind, template: Section, top: Uint8Array, genesis: Uint8Array): Section {
+export function batchRequest(template: Section, top: Uint8Array, genesis: Uint8Array): Section {
   const ids = sameBytes(top, genesis) ? genesis : concat(top, genesis);
-  let req = withFields(template, { block_ids: { type: T.STR, value: ids }, start_height: u64(0) });
-  if (kind === 'blocks') req = withFields(req, { requested_info: { type: T.U8, value: 0 }, pool_info_since: u64(0), max_block_count: u64(BLOCKS_BATCH) });
-  return req;
+  return withFields(template, {
+    block_ids: { type: T.STR, value: ids },
+    start_height: u64(0),
+    requested_info: { type: T.U8, value: 0 },
+    pool_info_since: u64(0),
+    max_block_count: u64(BLOCKS_BATCH),
+  });
 }
 
 /**
@@ -141,52 +121,37 @@ export function requestKey(top: Uint8Array, req: Section): string {
   return `${hex(top)}|${hex(encode(new Map(rest)))}`;
 }
 
-function answerSize(kind: Kind, r: Section): number {
-  return kind === 'hashes' ? (getBlob(r, 'm_block_ids')?.length ?? 0) / 32 : arrayLength(r, 'blocks') ?? 0;
-}
-
 export class ScanPrefetcher {
   #io: PrefetchIO;
-  #ahead: Record<Kind, Map<number, Ahead>> = { hashes: new Map(), blocks: new Map() };
-  #last: Partial<Record<Kind, LastAnswer>> = {};
-  /** which pull of its refresh call wallet2's last hash request was (1-based, 0 = unknown) */
-  #hashPull = 0;
-  /** whether wallet2 still rounds its first pull of a refresh call (see nextStart) */
-  #granular = true;
+  #ahead = new Map<number, Ahead>();
+  /** the last answer wallet2 got: [start, start + n) */
+  #last: { start: number; n: number } | null = null;
   #origin = '';
-  #template: Partial<Record<Kind, Section>> = {};
+  #template: Section | null = null;
   #genesis: Uint8Array | null = null;
-  /** wallet2 fetches hashes (not blocks) only up to its restore height */
-  #hashesUntil = 0;
-  /** block prefetching is on hold until a node has shown it honours max_block_count */
-  #blocksProven = false;
-  #blocksOff = false;
+  /** the node ignores max_block_count (older nodes): no prefetching */
+  #off = false;
   #closed = false;
   #running = 0;
   #queue: (() => void)[] = [];
   readonly stats = { hits: 0, misses: 0, prefetched: 0 };
 
-  /** optional trace of what is planned and matched */
-  debug: ((msg: string) => void) | null = null;
-
   constructor(io: PrefetchIO) {
     this.#io = io;
-  }
-
-  setHashTarget(height: number): void {
-    this.#hashesUntil = Math.max(0, Math.floor(height));
   }
 
   close(): void {
     this.#closed = true;
     this.#reset();
+    for (const go of this.#queue.splice(0)) go();
   }
 
-  /** run fn when one of the PARALLEL slots is free */
+  /** run fn when one of the parallel() slots is free */
   async #slot<R>(fn: () => Promise<R>): Promise<R> {
-    if (this.#running >= parallel(this.#origin)) await new Promise<void>((r) => this.#queue.push(r));
+    while (this.#running >= parallel(this.#origin)) await new Promise<void>((r) => this.#queue.push(r));
     this.#running++;
     try {
+      if (this.#closed) throw new Error('closed');
       return await fn();
     } finally {
       this.#running--;
@@ -195,18 +160,19 @@ export class ScanPrefetcher {
   }
 
   #reset() {
-    this.#ahead.hashes.clear();
-    this.#ahead.blocks.clear();
-    this.#last = {};
-    this.#template = {};
-    this.#hashPull = 0;
+    this.#ahead.clear();
+    this.#last = null;
+    this.#template = null;
   }
 
-  /** Handle one of wallet2's requests; `forward()` sends it to the node as is. */
-  async request(url: string, body: Uint8Array | string | undefined, forward: () => Promise<RawResponse>): Promise<RawResponse> {
+  /**
+   * Handle one of wallet2's requests. `forward(body?)` sends it to the node:
+   * as is, or with the given body (the same request asking for at most
+   * BLOCKS_BATCH blocks, so wallet2 gets to work sooner).
+   */
+  async request(url: string, body: Uint8Array | string | undefined, forward: (body?: Uint8Array) => Promise<RawResponse>): Promise<RawResponse> {
     const u = new URL(url);
-    const kind: Kind | null = u.pathname === PATH.hashes ? 'hashes' : u.pathname === PATH.blocks ? 'blocks' : null;
-    if (!kind || !(body instanceof Uint8Array) || this.#closed) return forward();
+    if (u.pathname !== PATH || !(body instanceof Uint8Array) || this.#closed) return forward();
     let req: Section;
     try {
       req = decode(body);
@@ -224,66 +190,38 @@ export class ScanPrefetcher {
     const genesis = ids.slice(ids.length - 32);
     if (this.#genesis && !sameBytes(genesis, this.#genesis)) this.#reset();
     this.#genesis = genesis;
-    this.#template[kind] = req;
-    if (kind === 'hashes') this.#hashPull = this.#whichPull(top);
+    this.#template = req;
 
     let res: RawResponse | null = null;
     // requests that want pool data (the first of each wallet2 refresh) always go out as they are
-    if (info === 0) {
-      const key = requestKey(top, req);
+    const at = this.#last ? this.#last.start + this.#last.n - 1 : undefined;
+    const entry = info === 0 && at !== undefined ? this.#ahead.get(at) : undefined;
+    if (entry) {
+      this.#ahead.delete(at!);
       const timeout = new Promise<null>((r) => setTimeout(() => r(null), WAIT_MS));
-      for (const height of this.#candidates(kind)) {
-        const entry = this.#ahead[kind].get(height);
-        const got = entry && (await Promise.race([entry.key, timeout]));
-        this.debug?.(`${kind} lookup ${height}: ${entry ? (got === key ? 'key match' : `key differs (${String(got).slice(60)} vs ${key.slice(60)})`) : 'none'} [have ${[...this.#ahead[kind].keys()].join(',')}]`);
-        if (!entry || got !== key) continue;
-        this.#ahead[kind].delete(height);
-        res = await Promise.race([entry.res, timeout]);
-        break;
-      }
+      if ((await Promise.race([entry.key, timeout])) === requestKey(top, req)) res = await Promise.race([entry.res, timeout]);
     }
+    let capped = false;
     if (res) this.stats.hits++;
     else {
       this.stats.misses++;
-      this.#ahead[kind].clear(); // planned on a grid wallet2 has left
-      res = await forward();
+      // wallet2 went elsewhere: drop the plan. (A request with pool data starts a
+      // new refresh from where wallet2 was, e.g. after a pause: keep what's ahead.)
+      if (info === 0) this.#ahead.clear();
+      const max = getNum(req, 'max_block_count') ?? 0;
+      capped = !this.#off && !(max > 0 && max <= BLOCKS_BATCH);
+      res = await forward(capped ? encode(withFields(req, { max_block_count: u64(BLOCKS_BATCH) })) : undefined);
     }
-    this.#plan(kind, res);
+    this.#plan(res, capped);
     return res;
   }
 
-  /** Recognise a hash request as the first of a refresh call or a continuation. */
-  #whichPull(top: Uint8Array): number {
-    const last = this.#last.hashes;
-    if (!last?.hashes) return 1;
-    const end = last.start + last.n;
-    const is = (height: number) => {
-      const i = height - last.start;
-      return i >= 0 && i < last.n && sameBytes(top, last.hashes!.subarray(i * 32, i * 32 + 32));
-    };
-    if (is(end - 3)) return this.#hashPull > 0 && this.#hashPull < HASH_PULLS_PER_REFRESH ? this.#hashPull + 1 : 2;
-    if (is(nextStart('hashes', end, 0, true))) {
-      this.#granular = true;
-      return 1;
-    }
-    if (is(end - 1)) {
-      this.#granular = false;
-      return 1;
-    }
-    return 0;
-  }
-
-  /** Heights wallet2's next request may start from (the key match picks the right one). */
-  #candidates(kind: Kind): number[] {
-    const last = this.#last[kind];
-    if (!last) return [];
-    const end = last.start + last.n;
-    return kind === 'blocks' ? [end - 1] : [...new Set([end - 3, nextStart(kind, end, 0, true), end - 1])];
-  }
-
-  /** After an answer went to wallet2: keep the next few batches in flight. */
-  #plan(kind: Kind, res: RawResponse) {
-    if (this.#closed || res.status !== 200) return;
+  /**
+   * After an answer went to wallet2: download the next batches while it works.
+   * `capped`: wallet2's request was sent asking for at most BLOCKS_BATCH blocks.
+   */
+  #plan(res: RawResponse, capped: boolean) {
+    if (this.#closed || this.#off || res.status !== 200) return;
     let r: Section;
     try {
       r = decodeShallow(res.body);
@@ -293,64 +231,42 @@ export class ScanPrefetcher {
     if (getString(r, 'status') !== 'OK') return;
     const start = getNum(r, 'start_height');
     const tip = getNum(r, 'current_height');
-    const n = answerSize(kind, r);
-    if (start === undefined || tip === undefined || !Number.isInteger(n) || n < 3) return;
-    const hashes = kind === 'hashes' ? getBlob(r, 'm_block_ids')!.slice() : undefined;
-    this.#last[kind] = { start, n, hashes };
-    const ahead = this.#ahead[kind];
-    const now = Date.now();
-    for (const [height, e] of ahead) if (height < start + n - 3 || now - e.at > STALE_MS) ahead.delete(height);
-    // a short answer means wallet2 has reached the node's tip
-    if (kind === 'hashes' ? n < HASH_BATCH : this.#blocksOff || n < BLOCKS_BATCH) return;
-
-    // the path wallet2 will take: one height per future request
-    const plan: number[] = [];
-    if (kind === 'hashes' && !this.#hashPull) {
-      plan.push(start + n - 3, nextStart(kind, start + n, 0, this.#granular)); // not sure which pull this was: cover both
-    } else {
-      let pull = this.#hashPull;
-      let end = start + n;
-      const depth = kind === 'blocks' && !this.#blocksProven ? 1 : AHEAD[kind];
-      for (let k = 0; k < depth; k++) {
-        const height = nextStart(kind, end, pull, this.#granular);
-        plan.push(height);
-        pull = pull >= HASH_PULLS_PER_REFRESH ? 1 : pull + 1;
-        end = height + (kind === 'hashes' ? HASH_BATCH : BLOCKS_BATCH);
-      }
+    const n = arrayLength(r, 'blocks') ?? 0;
+    if (start === undefined || tip === undefined || n < 2) return;
+    this.#last = { start, n };
+    if (capped && n > BLOCKS_BATCH) {
+      this.#off = true; // the node ignores max_block_count: batches would never line up
+      return;
     }
-    this.debug?.(`${kind} answer ${start}+${n} (pull ${this.#hashPull}) -> plan ${plan.join(',')}`);
-    plan.forEach((height, k) => {
-      if (height + 3 >= tip || ahead.has(height)) return;
-      if (kind === 'hashes' && this.#hashesUntil && height >= this.#hashesUntil) return;
-      // the next batch's starting hash is in this answer already
-      const i = height - start;
-      const known = hashes && i >= 0 && i < n ? hashes.slice(i * 32, i * 32 + 32) : null;
-      ahead.set(height, this.#fetch(kind, height, known, k % 2));
-    });
+    const now = Date.now();
+    for (const [height, e] of this.#ahead) if (height < start + n - 1 || now - e.at > STALE_MS) this.#ahead.delete(height);
+    // a short answer means wallet2 has reached the node's tip
+    if (n < Math.min(BLOCKS_BATCH, 100)) return;
+    // wallet2 continues from the last block it got, and each batch from the last of the one before
+    for (let k = 0, height = start + n - 1; k < parallel(this.#origin); k++, height += BLOCKS_BATCH - 1) {
+      if (height + 2 >= tip) break;
+      if (!this.#ahead.has(height)) this.#ahead.set(height, this.#fetch(height));
+    }
   }
 
-  #fetch(kind: Kind, height: number, knownHash: Uint8Array | null, slot: number): Ahead {
+  #fetch(height: number): Ahead {
     const origin = this.#origin;
-    const template = this.#template[kind]!;
+    const template = this.#template!;
     const genesis = this.#genesis!;
-    const hash = (knownHash ? Promise.resolve(knownHash) : this.#slot(() => this.#io.blockHash(origin, height)))
+    const hash = this.#slot(() => this.#io.blockHash(origin, height))
       .then((h) => (h.length === 32 && !this.#closed && origin === this.#origin ? h : null))
       .catch(() => null);
     const res = hash.then(async (h) => {
       if (!h) return null;
       this.stats.prefetched++;
-      const out = await this.#slot(() => (this.#closed ? Promise.reject(new Error('closed')) : this.#io.post(origin, PATH[kind], encode(batchRequest(kind, template, h, genesis)), slot)));
+      const out = await this.#slot(() => this.#io.post(origin, PATH, encode(batchRequest(template, h, genesis))));
       if (out.status !== 200) return null;
       const r = decodeShallow(out.body);
-      this.debug?.(`${kind} prefetched ${height}: status ${getString(r, 'status')} start ${getNum(r, 'start_height')} n ${answerSize(kind, r)}`);
       // the answer starting at this height proves the block is on the node's chain
       if (getString(r, 'status') !== 'OK' || getNum(r, 'start_height') !== height) return null;
-      if (kind === 'blocks') {
-        if (answerSize(kind, r) > BLOCKS_BATCH) {
-          this.#blocksOff = true; // max_block_count ignored: batches would never line up
-          return null;
-        }
-        this.#blocksProven = true;
+      if ((arrayLength(r, 'blocks') ?? 0) > BLOCKS_BATCH) {
+        this.#off = true; // the node ignores max_block_count
+        return null;
       }
       return out;
     }).catch(() => null);

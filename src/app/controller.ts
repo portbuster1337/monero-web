@@ -68,8 +68,13 @@ export interface AppState {
 
 const SYNC_BASE_MS = 60_000;
 const SAVE_EVERY_MS = 5 * 60_000;
-/** a long scan pauses this often so its progress can be saved */
-const CHECKPOINT_MS = 2 * 60_000;
+/**
+ * A long scan is paused this often to save its progress (a pause costs the
+ * batch wallet2 was downloading), and only once it has got this far since it
+ * (re)started, so a slow connection still makes progress between pauses.
+ */
+const CHECKPOINT_MS = 5 * 60_000;
+const CHECKPOINT_MIN_BLOCKS = 2000;
 const VERIFY_EVERY_MS = 15 * 60_000;
 const NODE_LIST_TTL_MS = 6 * 3600_000;
 /** how long a closed wallet may take to finish its last batch and save */
@@ -606,8 +611,6 @@ export class Controller {
         }
         if (target !== current) await wallet.setRestoreHeight(target);
       }
-      // wallet2 downloads only block hashes up to the restore height
-      wallet.worker.prefetch.setHashTarget(await wallet.getRestoreHeight());
       this.#primary = primary;
       this.#witnesses = witnesses;
       this.#lastVerify = Date.now();
@@ -655,10 +658,14 @@ export class Controller {
         // so locking, switching wallets or closing the tab loses little work.
         for (;;) {
           let checkpoint = false;
+          const from = this.state.sync.height;
+          const startedAt = Date.now();
           const timer = setInterval(() => {
+            if (checkpoint || Date.now() - Math.max(this.#lastSave, startedAt) < CHECKPOINT_MS) return;
+            if (this.state.sync.height - from < CHECKPOINT_MIN_BLOCKS) return;
             checkpoint = true;
             void wallet.stopSync().catch(() => {});
-          }, CHECKPOINT_MS);
+          }, 15_000);
           let result;
           try {
             result = await wallet.sync();

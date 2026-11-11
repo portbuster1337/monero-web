@@ -3,7 +3,7 @@
 // checks that the prefetcher predicts wallet2's requests). Needs
 // .test-wallets/stagenet.json.
 //
-//   node test/manual/prefetch-trace.ts [node-url] [wallet A|B|mainnet:<blocks back>] [restore-height]
+//   [PREFETCH=off] node test/manual/prefetch-trace.ts [node-url] [wallet A|B|mainnet:<blocks back>] [restore-height]
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -41,7 +41,7 @@ const pf = new ScanPrefetcher({
   },
 });
 
-pf.debug = (m) => log('  pf:', m);
+if (process.env.PREFETCH === 'off') pf.close();
 const hex = (b?: Uint8Array) => (b ? Buffer.from(b).toString('hex').slice(0, 8) : '-');
 let traced = 0;
 moneroTs.HttpClient.request = async (req: any) => {
@@ -56,7 +56,7 @@ moneroTs.HttpClient.request = async (req: any) => {
   const before = { ...pf.stats };
   let res;
   try {
-    res = await pf.request(req.uri, req.body, () => post(req.uri, req.body));
+    res = await pf.request(req.uri, req.body, (b) => post(req.uri, b ?? req.body));
   } catch (e) {
     log('REQUEST FAILED', path, (e as Error).message);
     throw e;
@@ -89,7 +89,6 @@ const wallet = await moneroTs.createWalletFull({
   server: { uri: node, proxyToWorker: false },
   proxyToWorker: false,
 });
-pf.setHashTarget(await wallet.getRestoreHeight());
 const r = await wallet.sync();
 log('synced', await wallet.getHeight(), 'blocks', r.getNumBlocksFetched(), 'prefetch stats', JSON.stringify(pf.stats));
 await wallet.close();
