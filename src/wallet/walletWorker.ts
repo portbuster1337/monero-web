@@ -49,10 +49,10 @@ export class WalletWorker {
   constructor(router: NetRouter, workerUrl = './wallet.worker.js', opts: { prefetch?: boolean } = {}) {
     this.#router = router;
     this.prefetch = new ScanPrefetcher({
-      post: (origin, path, body) => this.#prefetchRequest(`${origin}${path}`, body, `scan prefetch ${path}`),
-      blockHash: async (origin, height) => {
+      post: (origin, path, body, signal) => this.#prefetchRequest(`${origin}${path}`, body, `scan prefetch ${path}`, signal),
+      blockHash: async (origin, height, signal) => {
         const body = JSON.stringify({ jsonrpc: '2.0', id: '0', method: 'on_get_block_hash', params: [height] });
-        const res = await this.#prefetchRequest(`${origin}/json_rpc`, body, 'scan prefetch block hash');
+        const res = await this.#prefetchRequest(`${origin}/json_rpc`, body, 'scan prefetch block hash', signal);
         const hash = parseHex32(JSON.parse(new TextDecoder().decode(res.body))?.result);
         if (!hash) throw new Error('bad block hash');
         return hash;
@@ -132,9 +132,10 @@ export class WalletWorker {
   }
 
   /** Prefetches go to wallet2's node over the same circuit as its own requests. */
-  async #prefetchRequest(url: string, body: Uint8Array | string, purpose: string): Promise<RawResponse> {
+  async #prefetchRequest(url: string, body: Uint8Array | string, purpose: string, signal: AbortSignal): Promise<RawResponse> {
     if (this.#offline) throw new Error('Wallet closed');
     const ac = new AbortController();
+    signal.addEventListener('abort', () => ac.abort(), { once: true });
     const id = -(++this.#prefetchSeq);
     this.#inflight.set(id, ac);
     try {

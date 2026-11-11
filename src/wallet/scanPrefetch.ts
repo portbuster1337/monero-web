@@ -25,9 +25,9 @@ import type { RawResponse } from '../net/tor.ts';
 
 export interface PrefetchIO {
   /** POST a binary RPC request to the node (over wallet2's own circuit). */
-  post(origin: string, path: string, body: Uint8Array): Promise<RawResponse>;
+  post(origin: string, path: string, body: Uint8Array, signal: AbortSignal): Promise<RawResponse>;
   /** Hash of the main-chain block at a height (JSON-RPC on_getblockhash). */
-  blockHash(origin: string, height: number): Promise<Uint8Array>;
+  blockHash(origin: string, height: number, signal: AbortSignal): Promise<Uint8Array>;
 }
 
 const PATH = '/getblocks.bin';
@@ -40,23 +40,21 @@ export const BLOCKS_BATCH = 200;
 /** prefetched answers nobody asked for are dropped after this */
 const STALE_MS = 3 * 60_000;
 /**
- * Batches in flight at once. Over Tor a single download is slow (each stream
- * has a small flow-control window), several on one circuit are 2-3x faster.
- * monerod accepts only 3 RPC connections per public IP by default, and a
- * clearnet node sees one Tor exit: wallet2's own request plus 2 prefetches.
- * An onion node sees all connections come from its local Tor, which gets 25.
+ * Batches downloading at once. Over Tor one download is slow (each stream has
+ * a small flow-control window); two on a circuit move about twice as much.
+ * More would mostly share the circuit's own window, and stretch each download
+ * on a slow circuit. (monerod also accepts only 3 RPC connections per public
+ * IP by default, and a clearnet node sees one Tor exit for all of them.)
  */
-function parallel(origin: string): number {
-  return /\.onion(:\d+)?$/.test(origin) ? 3 : 2;
-}
-/** don't wait longer than this for a prefetch that is still running */
-const WAIT_MS = 60_000;
+const PARALLEL = 2;
 
 interface Ahead {
   /** requestKey() of the request sent for this batch (null if it could not be made) */
   key: Promise<string | null>;
   res: Promise<RawResponse | null>;
   at: number;
+  /** stops the download when the batch is no longer wanted */
+  abort: AbortController;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -146,9 +144,18 @@ export class ScanPrefetcher {
     for (const go of this.#queue.splice(0)) go();
   }
 
-  /** run fn when one of the parallel() slots is free */
+  /** forget planned batches, stopping their downloads */
+  #drop(height?: number) {
+    for (const [h, e] of this.#ahead) {
+      if (height !== undefined && h !== height) continue;
+      e.abort.abort();
+      this.#ahead.delete(h);
+    }
+  }
+
+  /** run fn when one of the PARALLEL download slots is free */
   async #slot<R>(fn: () => Promise<R>): Promise<R> {
-    while (this.#running >= parallel(this.#origin)) await new Promise<void>((r) => this.#queue.push(r));
+    while (this.#running >= PARALLEL) await new Promise<void>((r) => this.#queue.push(r));
     this.#running++;
     try {
       if (this.#closed) throw new Error('closed');
@@ -160,7 +167,7 @@ export class ScanPrefetcher {
   }
 
   #reset() {
-    this.#ahead.clear();
+    this.#drop();
     this.#last = null;
     this.#template = null;
   }
@@ -198,8 +205,9 @@ export class ScanPrefetcher {
     const entry = info === 0 && at !== undefined ? this.#ahead.get(at) : undefined;
     if (entry) {
       this.#ahead.delete(at!);
-      const timeout = new Promise<null>((r) => setTimeout(() => r(null), WAIT_MS));
-      if ((await Promise.race([entry.key, timeout])) === requestKey(top, req)) res = await Promise.race([entry.res, timeout]);
+      // a matching download still arriving is waited for: asking again would only compete with it
+      if ((await entry.key) === requestKey(top, req)) res = await entry.res;
+      else entry.abort.abort();
     }
     let capped = false;
     if (res) this.stats.hits++;
@@ -207,7 +215,7 @@ export class ScanPrefetcher {
       this.stats.misses++;
       // wallet2 went elsewhere: drop the plan. (A request with pool data starts a
       // new refresh from where wallet2 was, e.g. after a pause: keep what's ahead.)
-      if (info === 0) this.#ahead.clear();
+      if (info === 0) this.#drop();
       const max = getNum(req, 'max_block_count') ?? 0;
       capped = !this.#off && !(max > 0 && max <= BLOCKS_BATCH);
       res = await forward(capped ? encode(withFields(req, { max_block_count: u64(BLOCKS_BATCH) })) : undefined);
@@ -239,11 +247,11 @@ export class ScanPrefetcher {
       return;
     }
     const now = Date.now();
-    for (const [height, e] of this.#ahead) if (height < start + n - 1 || now - e.at > STALE_MS) this.#ahead.delete(height);
+    for (const [height, e] of this.#ahead) if (height < start + n - 1 || now - e.at > STALE_MS) this.#drop(height);
     // a short answer means wallet2 has reached the node's tip
     if (n < Math.min(BLOCKS_BATCH, 100)) return;
     // wallet2 continues from the last block it got, and each batch from the last of the one before
-    for (let k = 0, height = start + n - 1; k < parallel(this.#origin); k++, height += BLOCKS_BATCH - 1) {
+    for (let k = 0, height = start + n - 1; k < PARALLEL; k++, height += BLOCKS_BATCH - 1) {
       if (height + 2 >= tip) break;
       if (!this.#ahead.has(height)) this.#ahead.set(height, this.#fetch(height));
     }
@@ -253,13 +261,15 @@ export class ScanPrefetcher {
     const origin = this.#origin;
     const template = this.#template!;
     const genesis = this.#genesis!;
-    const hash = this.#slot(() => this.#io.blockHash(origin, height))
+    const abort = new AbortController();
+    // (the tiny hash lookup doesn't wait for a download slot)
+    const hash = this.#io.blockHash(origin, height, abort.signal)
       .then((h) => (h.length === 32 && !this.#closed && origin === this.#origin ? h : null))
       .catch(() => null);
     const res = hash.then(async (h) => {
       if (!h) return null;
       this.stats.prefetched++;
-      const out = await this.#slot(() => this.#io.post(origin, PATH, encode(batchRequest(template, h, genesis))));
+      const out = await this.#slot(() => (abort.signal.aborted ? Promise.reject(new Error('dropped')) : this.#io.post(origin, PATH, encode(batchRequest(template, h, genesis)), abort.signal)));
       if (out.status !== 200) return null;
       const r = decodeShallow(out.body);
       // the answer starting at this height proves the block is on the node's chain
@@ -270,6 +280,6 @@ export class ScanPrefetcher {
       }
       return out;
     }).catch(() => null);
-    return { key: hash.then((h) => (h ? requestKey(h, template) : null)), res, at: Date.now() };
+    return { key: hash.then((h) => (h ? requestKey(h, template) : null)), res, at: Date.now(), abort };
   }
 }

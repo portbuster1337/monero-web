@@ -63,7 +63,7 @@ class FakeNode {
 function harness(node: FakeNode, enabled = true) {
   const io: PrefetchIO = {
     post: (_o, path, body) => node.handle(path, body, 'prefetch'),
-    blockHash: async (_o, height) => {
+    blockHash: async (_o, height, _signal) => {
       node.requests.push('prefetch hash');
       return node.chain[height];
     },

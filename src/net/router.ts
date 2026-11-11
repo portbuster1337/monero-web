@@ -291,8 +291,9 @@ export class NetRouter {
       return await tor.fetch(req.url, { ...opts, isolationKey: isolation });
     } catch (e) {
       // A stream that failed to open (exit DNS failure, unreachable intro
-      // point, …) keeps failing on the same circuit: retry once on a new one.
-      if (!(e instanceof TorConnectError) || e.timedOut || req.signal?.aborted) throw e;
+      // point, …) or stopped delivering data keeps failing on the same
+      // circuit: retry once on a new one.
+      if (!(e instanceof TorConnectError) || (e.timedOut && !e.stalled) || req.signal?.aborted) throw e;
       if (!req.isolation) this.#salts.set(`${host}:${port}`, randomId());
       const retryKey = req.isolation ? `${req.isolation}:retry:${randomId()}` : this.isolationFor(host, port);
       return tor.fetch(req.url, { ...opts, isolationKey: retryKey });

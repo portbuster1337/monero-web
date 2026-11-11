@@ -27,6 +27,8 @@ export interface TorFetchInit {
   body?: Uint8Array | string;
   isolationKey?: string;
   timeoutMs?: number;
+  /** give up if no data arrives for this long (a stalled stream); default 90 s */
+  idleMs?: number;
   signal?: AbortSignal;
 }
 
@@ -41,11 +43,14 @@ export interface RawResponse {
 export class TorConnectError extends Error {
   readonly torKind?: string;
   readonly timedOut: boolean;
-  constructor(message: string, torKind?: string, timedOut = false) {
+  /** the stream stopped delivering data: a new circuit usually helps */
+  readonly stalled: boolean;
+  constructor(message: string, torKind?: string, timedOut = false, stalled = false) {
     super(message);
     this.name = 'TorConnectError';
     this.torKind = torKind;
     this.timedOut = timedOut;
+    this.stalled = stalled;
   }
 }
 
@@ -149,28 +154,81 @@ export class TorTransport {
     const client = this.#client;
     if (!client) throw new Error('Tor is not running');
     const timeout = timeoutSignal(init.timeoutMs ?? 120_000);
-    const signal = anySignal([init.signal, timeout]);
-    let res: Response;
-    try {
-      res = await client.fetch(url, {
-        method: init.method ?? 'GET',
-        headers: init.headers,
-        body: init.body,
-        signal,
-        anonOptions: init.isolationKey ? { isolationKey: init.isolationKey } : undefined,
-      });
-    } catch (e) {
+    // Over Tor a stream sometimes just stops: no data, no error. Notice it
+    // within idleMs instead of waiting for the overall timeout.
+    const idle = new AbortController();
+    const idleMs = init.idleMs ?? 90_000;
+    let timer = setTimeout(() => idle.abort(), idleMs);
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => idle.abort(), idleMs);
+    };
+    const signal = anySignal([init.signal, timeout, idle.signal]);
+    const fail = (e: unknown): Error => {
       const err = e as Error & { code?: string; torKind?: string };
-      if (timeout.aborted) throw new TorConnectError('Request over Tor timed out', err.torKind, true);
-      if (init.signal?.aborted) throw new Error('Request cancelled');
-      throw new TorConnectError(`Tor request failed: ${err.message}${err.torKind ? ` (${err.torKind})` : ''}`, err.torKind);
+      if (init.signal?.aborted) return new Error('Request cancelled');
+      if (timeout.aborted) return new TorConnectError('Request over Tor timed out', err.torKind, true);
+      if (idle.signal.aborted) return new TorConnectError(`Tor stream stalled (no data for ${Math.round(idleMs / 1000)} s)`, err.torKind, true, true);
+      return new TorConnectError(`Tor request failed: ${err.message}${err.torKind ? ` (${err.torKind})` : ''}`, err.torKind);
+    };
+    try {
+      let res: Response;
+      try {
+        res = await client.fetch(url, {
+          method: init.method ?? 'GET',
+          headers: init.headers,
+          body: init.body,
+          signal,
+          anonOptions: init.isolationKey ? { isolationKey: init.isolationKey } : undefined,
+        });
+      } catch (e) {
+        throw fail(e);
+      }
+      alive();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        const reader = res.body?.getReader();
+        if (reader) {
+          const aborted = new Promise<never>((_, reject) => {
+            const stop = () => {
+              reader.cancel().catch(() => {});
+              reject(new Error('aborted'));
+            };
+            if (signal.aborted) stop();
+            else signal.addEventListener('abort', stop, { once: true });
+          });
+          aborted.catch(() => {});
+          for (;;) {
+            const { done, value } = await Promise.race([reader.read(), aborted]);
+            if (done) break;
+            chunks.push(value);
+            size += value.length;
+            alive();
+          }
+        } else {
+          chunks.push(new Uint8Array(await res.arrayBuffer()));
+          size = chunks[0].length;
+        }
+      } catch (e) {
+        throw fail(e);
+      }
+      const body = chunks.length === 1 ? chunks[0] : new Uint8Array(size);
+      if (chunks.length > 1) {
+        let o = 0;
+        for (const c of chunks) {
+          body.set(c, o);
+          o += c.length;
+        }
+      }
+      const headers: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      return { status: res.status, statusText: res.statusText, headers, body };
+    } finally {
+      clearTimeout(timer);
     }
-    const body = new Uint8Array(await res.arrayBuffer());
-    const headers: Record<string, string> = {};
-    res.headers.forEach((v, k) => {
-      headers[k] = v;
-    });
-    return { status: res.status, statusText: res.statusText, headers, body };
   }
 
   close(): void {

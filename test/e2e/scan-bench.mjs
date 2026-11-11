@@ -59,7 +59,8 @@ try {
 
   const sample = () => page.evaluate(() => {
     const s = window.__xtw.state;
-    return { conn: s.conn.status, msg: s.conn.message, sync: s.sync.state, h: s.sync.height, target: s.sync.target, stats: window.__xtw.scanStats };
+    const recent = window.__xtw.activity.slice(-3).map((a) => `${a.path} ${a.status ?? a.error ?? ''} ${a.ms ?? ''}ms`);
+    return { conn: s.conn.status, msg: s.conn.message, sync: s.sync.state, err: s.sync.error, h: s.sync.height, target: s.sync.target, stats: window.__xtw.scanStats, recent };
   });
   let s;
   let tConn = 0;
@@ -73,7 +74,7 @@ try {
     }
     if (tConn && s.sync === 'synced') break;
     if (Date.now() - lastLog > 30_000) {
-      log(`${s.conn} ${s.sync} ${s.h}/${s.target} ${JSON.stringify(s.stats)}`);
+      log(`${s.conn} ${s.sync}${s.err ? ` (${s.err})` : ''} ${s.h}/${s.target} ${JSON.stringify(s.stats)} last: ${s.recent.join(' | ')}`);
       lastLog = Date.now();
     }
     if (Date.now() > deadline) throw new Error('timeout');
