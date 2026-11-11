@@ -2,6 +2,7 @@ import { useState } from 'preact/hooks';
 import type { Controller } from '../app/controller.ts';
 import type { Network } from '../monero/networks.ts';
 import { Field, ErrorText, useAction, useStore } from './common.tsx';
+import { ThemeSelect } from './wallets.tsx';
 
 function NetworkPicker(props: { value: Network; onChange: (n: Network) => void }) {
   return (
@@ -42,6 +43,7 @@ export function Welcome(props: { c: Controller }) {
         <button class="btn btn-secondary btn-lg" disabled={!!s.bootError} onClick={() => props.c.go('restore')}>Restore from seed</button>
         {s.wallets.length > 0 && <button class="btn btn-link" onClick={() => props.c.go('unlock')}>Back to unlock</button>}
       </div>
+      <ThemeSelect />
     </div>
   );
 }
@@ -193,11 +195,12 @@ export function Unlock(props: { c: Controller }) {
       <Field label="Password">
         <input type="password" autocomplete="current-password" autoFocus value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} />
       </Field>
-      <ErrorText error={unlock.error} />
+      <ErrorText error={unlock.error ?? s.openError} />
       <button type="submit" class="btn btn-primary btn-lg" disabled={unlock.busy || !pw}>{unlock.busy ? 'Unlocking…' : 'Unlock'}</button>
       <div class="row row-center">
         <button type="button" class="btn btn-link" onClick={() => props.c.go('welcome')}>Add another wallet</button>
       </div>
+      <ThemeSelect />
     </form>
   );
 }

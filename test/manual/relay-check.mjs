@@ -15,7 +15,7 @@ const browser = await puppeteer.launch({
 });
 const page = await browser.newPage();
 page.on('pageerror', (e) => console.log('pageerror:', e.message));
-await page.goto(process.env.XTW_URL || 'https://127.0.0.1:8443/xmr-tor-wallet/', { waitUntil: 'domcontentloaded' });
+await page.goto(process.env.XTW_URL || 'https://127.0.0.1:8443/monero-web/', { waitUntil: 'domcontentloaded' });
 await page.waitForFunction(() => window.__xtw && window.__xtw.state.phase !== 'boot');
 const out = await page.evaluate(async (relay, node) => {
   const c = window.__xtw;

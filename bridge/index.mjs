@@ -259,7 +259,7 @@ const server = http.createServer((req, res) => {
     return send(res, req, 200, JSON.stringify({ relays: ['{ws}://{host}/tor'], bridge: { version: VERSION, relays: relays.addrs.size, source: relays.source } }), 'application/json; charset=utf-8');
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, req, 405, 'method not allowed');
-  if (opts.public && !fs.existsSync(path.join(opts.dist, 'index.html'))) return send(res, req, 200, 'Tor bridge for xmr-tor-wallet');
+  if (opts.public && !fs.existsSync(path.join(opts.dist, 'index.html'))) return send(res, req, 200, 'Tor bridge for monero-web');
   if (!hostAllowed(req.headers.host)) return send(res, req, 403, 'forbidden (unexpected Host header; see --allow-host)');
   return serveStatic(req, res);
 });
@@ -284,7 +284,7 @@ async function main() {
   relays.start().catch((e) => log.warn(`[relays] ${e.message}`));
   server.listen(opts.port, opts.host, () => {
     const shown = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
-    log.info(`xmr-tor-wallet ${VERSION} listening on http://${shown}:${opts.port}`);
+    log.info(`monero-web bridge ${VERSION} listening on http://${shown}:${opts.port}`);
     log.info(`  Tor relay bridge: ws://${shown}:${opts.port}/tor${opts.public ? ' (public: any web origin)' : ' (this origin only)'}`);
   });
 }

@@ -44,8 +44,12 @@ export interface SendReview {
 }
 
 export interface AppState {
-  phase: 'boot' | 'welcome' | 'create' | 'restore' | 'unlock' | 'wallet';
+  phase: 'boot' | 'welcome' | 'create' | 'restore' | 'unlock' | 'opening' | 'wallet';
   wallets: VaultMeta[];
+  /** name of the wallet being opened (phase "opening") */
+  opening?: string;
+  /** why the last wallet could not be opened, shown on the unlock screen */
+  openError?: string;
   /** relays in use, and the defaults (site + built-in) for the settings screen */
   relays: string[];
   defaultRelays: string[];
@@ -64,11 +68,26 @@ export interface AppState {
 
 const SYNC_BASE_MS = 60_000;
 const SAVE_EVERY_MS = 5 * 60_000;
+/** a long scan pauses this often so its progress can be saved */
+const CHECKPOINT_MS = 2 * 60_000;
 const VERIFY_EVERY_MS = 15 * 60_000;
 const NODE_LIST_TTL_MS = 6 * 3600_000;
+/** how long a closed wallet may take to finish its last batch and save */
+const RETIRE_WAIT_MS = 15_000;
 
 function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** true if p settles within ms */
+function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    p.then(() => true, () => true),
+    new Promise<boolean>((r) => {
+      timer = setTimeout(() => r(false), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 export class Controller {
@@ -84,6 +103,10 @@ export class Controller {
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #syncTimer: ReturnType<typeof setTimeout> | null = null;
   #syncing: Promise<void> | null = null;
+  /** set to end the scan loop at its next stop (reconnect, send, lock) */
+  #haltSync = false;
+  /** money arrived but its block was not cross-checked yet */
+  #pendingVerify = false;
   #paused = false;
   #failures = 0;
   #lastVerify = 0;
@@ -92,6 +115,8 @@ export class Controller {
   #pendingCreate: { wallet: Wallet; name: string; network: Network; password: string } | null = null;
   #defaultRelays: string[] = BUILTIN_RELAYS;
   #torStart: Promise<void> | null = null;
+  /** wallets that were just closed and are still saving, by id */
+  #retiring = new Map<string, Promise<void>>();
 
   #effectiveRelays(): string[] {
     return this.settings.relays.length ? this.settings.relays : this.#defaultRelays;
@@ -122,6 +147,16 @@ export class Controller {
 
   get activity(): ActivityEntry[] {
     return this.router.activity;
+  }
+
+  /** scan prefetcher counters of the open wallet's engine (for diagnostics) */
+  get scanStats(): { hits: number; misses: number; prefetched: number } | null {
+    return this.wallet ? { ...this.wallet.worker.prefetch.stats } : null;
+  }
+
+  /** wallet engines (workers) currently running, for diagnostics */
+  get engines(): number {
+    return WalletWorker.live;
   }
 
   // ------------------------------------------------------------ startup --
@@ -195,7 +230,14 @@ export class Controller {
   }
 
   #ensureWorker(): WalletWorker {
-    if (!this.#worker) this.#worker = new WalletWorker(this.router, './wallet.worker.js');
+    if (!this.#worker) {
+      // scan prefetching can be switched off for comparisons: localStorage xtw-prefetch=off
+      let prefetch = true;
+      try {
+        prefetch = localStorage.getItem('xtw-prefetch') !== 'off';
+      } catch { /* no storage */ }
+      this.#worker = new WalletWorker(this.router, './wallet.worker.js', { prefetch });
+    }
     return this.#worker;
   }
 
@@ -249,10 +291,39 @@ export class Controller {
   }
 
   async unlock(id: string, password: string): Promise<void> {
-    const { key, payload, meta } = await Vault.unlock(id, password);
-    const worker = this.#ensureWorker();
-    const wallet = await Wallet.open(worker, { network: meta.network, password, keys: payload.keys, cache: payload.cache });
-    await this.#enter(wallet, meta, key);
+    await this.#retiring.get(id); // a wallet that was just closed may still be saving
+    const unlocked = await Vault.unlock(id, password);
+    await this.#open(unlocked, password);
+  }
+
+  /**
+   * Open another wallet in this tab. Each wallet has its own password; a
+   * wrong one leaves the open wallet as it is.
+   */
+  async switchWallet(id: string, password: string): Promise<void> {
+    if (this.state.meta?.id === id) return;
+    await this.#retiring.get(id);
+    const unlocked = await Vault.unlock(id, password);
+    void this.#detach(true);
+    await this.#open(unlocked, password);
+  }
+
+  /** Close the open wallet (saved in the background) and go to create/restore. */
+  addWallet(): void {
+    void this.#detach(true);
+    this.store.set({ phase: 'welcome' });
+  }
+
+  async #open({ key, payload, meta }: Awaited<ReturnType<typeof Vault.unlock>>, password: string): Promise<void> {
+    this.store.set({ phase: 'opening', opening: meta.name, openError: undefined });
+    try {
+      const worker = this.#ensureWorker();
+      const wallet = await Wallet.open(worker, { network: meta.network, password, keys: payload.keys, cache: payload.cache });
+      await this.#enter(wallet, meta, key);
+    } catch (e) {
+      this.store.set({ phase: 'unlock', openError: `Could not open ${meta.name}: ${msg(e)}` });
+      throw e;
+    }
   }
 
   async #enter(wallet: Wallet, meta: VaultMeta, key: CryptoKey): Promise<void> {
@@ -261,8 +332,9 @@ export class Controller {
     // ask the browser not to evict the (encrypted) wallet data under storage pressure
     void navigator.storage?.persist?.().catch(() => false);
     await wallet.listen({
-      onProgress: (p) => this.store.set({ sync: { ...this.state.sync, state: 'syncing', height: p.height, target: p.endHeight, percent: Math.min(100, p.percent * 100) } }),
-      onBalances: (balance, unlocked) => this.store.set({ balance, unlocked }),
+      // a closed wallet may still report while it winds down: ignore it
+      onProgress: (p) => this.wallet === wallet && this.store.set({ sync: { ...this.state.sync, state: 'syncing', height: p.height, target: p.endHeight, percent: Math.min(100, p.percent * 100) } }),
+      onBalances: (balance, unlocked) => this.wallet === wallet && this.store.set({ balance, unlocked }),
     });
     const address = await wallet.getPrimaryAddress();
     this.store.set({ phase: 'wallet', meta, address, sync: { state: 'idle', height: await wallet.getHeight(), target: 0, percent: 0 } });
@@ -276,28 +348,82 @@ export class Controller {
     void this.connect();
   }
 
+  /**
+   * Lock: the wallet screen closes at once. The wallet's engine is shut down
+   * in the background (see #detach), so this never waits for a running scan.
+   */
   async lock(): Promise<void> {
+    void this.#detach(true).then(() => {
+      if (!this.wallet) this.#ensureWorker(); // warm up an engine for the next unlock
+    });
+    this.store.set({ phase: 'unlock' });
+    this.store.set({ wallets: await Vault.list() });
+  }
+
+  /**
+   * Take the open wallet out of the app right away (state cleared, timers and
+   * connection attempts cancelled, fresh Tor circuits for whatever comes next)
+   * and retire its engine. Resolves when the engine is gone.
+   */
+  #detach(save: boolean): Promise<void> {
+    const w = this.wallet;
+    const meta = this.state.meta;
+    const key = this.#key;
+    const address = this.state.address ?? '';
+    const syncing = this.#syncing;
     this.#connectSeq++;
     this.#stopTimers();
-    this.#paused = true;
-    const w = this.wallet;
-    if (w) {
-      await w.stopSync().catch(() => {});
-      await this.#syncing?.catch(() => {});
-      await this.#save().catch(() => {});
-      await w.close();
-    }
+    this.#haltSync = true;
+    this.#paused = false; // a pause belonged to the closed wallet's send or password change
     this.wallet = null;
     this.#key = null;
     this.#primary = null;
     this.#witnesses = [];
-    this.#paused = false;
+    this.#syncing = null;
+    this.#failures = 0;
+    this.#verifiedUpTo = 0;
+    this.#pendingVerify = false;
+    this.#lastSave = 0;
     this.router.newIdentity(); // a new session uses new, unlinkable Tor circuits
     this.store.set({
-      phase: 'unlock', meta: undefined, address: undefined, receive: undefined, balance: 0n, unlocked: 0n, txs: [],
+      meta: undefined, address: undefined, receive: undefined, balance: 0n, unlocked: 0n, txs: [],
       conn: { status: 'idle', message: '', witnesses: [] }, sync: { state: 'idle', height: 0, target: 0, percent: 0 },
-      wallets: await Vault.list(),
     });
+    if (!w) return Promise.resolve();
+    if (this.#worker === w.worker) this.#worker = null; // the next wallet gets a fresh engine
+    const done = this.#retire(w, save && key && meta ? { key, meta, address } : null, syncing);
+    if (meta) {
+      this.#retiring.set(meta.id, done);
+      void done.finally(() => {
+        if (this.#retiring.get(meta.id) === done) this.#retiring.delete(meta.id);
+      });
+    }
+    return done;
+  }
+
+  /**
+   * Shut down a closed wallet's engine: cut its network access (a scan still
+   * winding down can't send anything more), stop the scan, save what it
+   * scanned so far, then terminate the worker, which wipes its memory (keys
+   * included). If the scan doesn't stop in time the save is skipped; the
+   * wallet then resumes from its last checkpoint (at most CHECKPOINT_MS of
+   * scanning is lost).
+   */
+  async #retire(w: Wallet, save: { key: CryptoKey; meta: VaultMeta; address: string } | null, syncing: Promise<void> | null): Promise<void> {
+    w.worker.cutNetwork();
+    void w.stopSync().catch(() => {});
+    try {
+      const stopped = await settlesWithin(syncing ?? Promise.resolve(), RETIRE_WAIT_MS);
+      if (stopped && save) {
+        const data = await Promise.race([w.getData(), new Promise<null>((r) => setTimeout(() => r(null), RETIRE_WAIT_MS))]);
+        if (data) await Vault.save(save.meta.id, save.key, { ...data, primaryAddress: save.address });
+      }
+    } catch (e) {
+      console.warn('could not save the wallet while closing it:', msg(e));
+    } finally {
+      w.closed = true;
+      w.worker.terminate();
+    }
   }
 
   async revealSeed(password: string): Promise<string> {
@@ -319,10 +445,20 @@ export class Controller {
   }
 
   async deleteWallet(id: string): Promise<void> {
-    if (this.state.meta?.id === id) await this.lock();
+    if (this.state.meta?.id === id) await this.#detach(false);
+    await this.#retiring.get(id); // never let a background save bring it back
     await Vault.remove(id);
     const wallets = await Vault.list();
     this.store.set({ wallets, phase: wallets.length ? 'unlock' : 'welcome' });
+  }
+
+  async renameWallet(id: string, name: string): Promise<void> {
+    const clean = name.trim();
+    if (!clean) throw new Error('Enter a name');
+    await Vault.rename(id, clean);
+    const wallets = await Vault.list();
+    const meta = this.state.meta?.id === id ? { ...this.state.meta, name: clean } : this.state.meta;
+    this.store.set({ wallets, meta });
   }
 
   async #save(): Promise<void> {
@@ -380,6 +516,7 @@ export class Controller {
     const stale = () => seq !== this.#connectSeq || this.wallet !== wallet;
     this.#stopTimers();
     if (this.#syncing) {
+      this.#haltSync = true;
       await wallet.stopSync().catch(() => {});
       await this.#syncing.catch(() => {});
     }
@@ -469,6 +606,8 @@ export class Controller {
         }
         if (target !== current) await wallet.setRestoreHeight(target);
       }
+      // wallet2 downloads only block hashes up to the restore height
+      wallet.worker.prefetch.setHashTarget(await wallet.getRestoreHeight());
       this.#primary = primary;
       this.#witnesses = witnesses;
       this.#lastVerify = Date.now();
@@ -505,21 +644,59 @@ export class Controller {
   async syncNow(): Promise<void> {
     if (!this.wallet || this.#paused || this.#syncing || this.state.conn.status !== 'connected') return;
     const wallet = this.wallet;
+    const alive = () => this.wallet === wallet;
+    this.#haltSync = false;
     const run = (async () => {
       this.store.set({ sync: { ...this.state.sync, state: 'syncing', error: undefined } });
       try {
-        const result = await wallet.sync();
-        if (this.wallet !== wallet) return;
+        let receivedMoney = false;
+        let blocksFetched = 0;
+        // A long scan pauses every few minutes to save what it has scanned,
+        // so locking, switching wallets or closing the tab loses little work.
+        for (;;) {
+          let checkpoint = false;
+          const timer = setInterval(() => {
+            checkpoint = true;
+            void wallet.stopSync().catch(() => {});
+          }, CHECKPOINT_MS);
+          let result;
+          try {
+            result = await wallet.sync();
+          } finally {
+            clearInterval(timer);
+          }
+          if (!alive()) return;
+          receivedMoney ||= result.receivedMoney;
+          blocksFetched += result.blocksFetched;
+          if (!checkpoint || this.#haltSync) break;
+          // stopped for a checkpoint (blocksFetched stays 0 while wallet2 only
+          // downloads block hashes, so the height decides if it's done)
+          const tip = Math.max(this.state.sync.target, this.#primary?.info?.height ?? 0);
+          if ((await wallet.getHeight()) >= tip) break;
+          await this.#save();
+          if (!alive() || this.#haltSync) return;
+          await this.#refreshViews(); // show what was found so far
+        }
         this.#failures = 0;
-        await this.#refreshViews(true);
+        if (receivedMoney) this.#pendingVerify = true;
+        // stopped early for something else (reconnect, send…): be quick
+        const halted = this.#haltSync;
+        await this.#refreshViews(!halted);
         // persist when money moved, or periodically while new blocks arrive
-        if (result.receivedMoney || (result.blocksFetched > 0 && Date.now() - this.#lastSave > SAVE_EVERY_MS)) await this.#save();
+        if (receivedMoney || (blocksFetched > 0 && Date.now() - this.#lastSave > SAVE_EVERY_MS)) await this.#save();
+        if (!alive()) return;
         const height = await wallet.getHeight();
+        const tip = Math.max(this.state.sync.target, this.#primary?.info?.height ?? 0);
+        if (halted && height < tip) {
+          this.store.set({ sync: { ...this.state.sync, state: 'idle' } }); // not up to date yet: resumes later
+          return;
+        }
         this.store.set({ sync: { state: 'synced', height, target: height, percent: 100, lastAt: Date.now() } });
-        if (result.receivedMoney) await this.#verifyIncoming();
+        if (halted) return;
+        if (this.#pendingVerify) await this.#verifyIncoming();
         else if (Date.now() - this.#lastVerify > VERIFY_EVERY_MS) await this.#reverify();
       } catch (e) {
-        if (this.wallet !== wallet) return;
+        if (!alive()) return;
         this.#failures++;
         this.store.set({ sync: { ...this.state.sync, state: 'error', error: msg(e) } });
         if (this.#failures >= 3) {
@@ -532,9 +709,9 @@ export class Controller {
     try {
       await run;
     } finally {
-      this.#syncing = null;
+      if (this.#syncing === run) this.#syncing = null;
     }
-    if (!this.#paused && this.wallet === wallet && this.state.conn.status === 'connected') {
+    if (!this.#paused && alive() && this.state.conn.status === 'connected') {
       const jitter = Math.floor(Math.random() * SYNC_BASE_MS);
       this.#scheduleSync(this.state.sync.state === 'error' ? 15_000 : SYNC_BASE_MS + jitter);
     }
@@ -560,6 +737,7 @@ export class Controller {
     const heights = this.state.txs.filter((t) => t.direction === 'in' && t.height !== undefined && t.height > this.#verifiedUpTo).map((t) => t.height!);
     const target = heights.length ? Math.max(...heights) : undefined;
     const v = await this.#reverify(target);
+    if (v) this.#pendingVerify = false;
     if (v?.ok && target !== undefined && v.height >= target) this.#verifiedUpTo = target;
     if (v && !v.ok && v.disagree.length) {
       this.store.set({ sync: { ...this.state.sync, error: 'A recent payment could not be confirmed by independent nodes' } });
@@ -572,6 +750,7 @@ export class Controller {
     if (this.#syncTimer) clearTimeout(this.#syncTimer);
     try {
       if (this.#syncing) {
+        this.#haltSync = true;
         await this.wallet?.stopSync().catch(() => {});
         await this.#syncing.catch(() => {});
       }

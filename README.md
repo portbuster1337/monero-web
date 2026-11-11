@@ -1,7 +1,7 @@
 # Monero Tor Wallet
 
-**Use it: <https://portbuster.codeberg.page/xmr-tor-wallet/>** · source:
-<https://codeberg.org/portbuster/xmr-tor-wallet>
+**Use it: <https://portbuster.codeberg.page/monero-web/>** · source:
+<https://codeberg.org/portbuster/monero-web>
 
 A privacy-focused Monero wallet that runs **entirely in your browser** and
 only talks to the Monero network **through Tor**. It's a static website: host
@@ -20,6 +20,20 @@ no server of its own, nothing ever sent to whoever hosts the files.
   independent nodes, so a malicious one can't fake your balance or inflate fees.
 - **Storage**: the wallet is encrypted (PBKDF2-SHA256 600k → AES-256-GCM, on
   top of wallet2's own encryption) in the browser's IndexedDB.
+- **Several wallets** in one tab, each with its own password: click the wallet
+  name to switch. Opening another wallet saves and closes the current one.
+- **Themes**: System, Light, Dark, Midnight (pure black) and Sepia, from the
+  start screen or *Settings → Appearance*.
+
+## Monero's privacy features
+
+Transactions are built and signed by Monero's own wallet code (wallet2), so
+they use everything Monero has: **RingCT** (amounts hidden in Pedersen
+commitments, Bulletproofs+ range proofs), **CLSAG ring signatures** with 16
+ring members, and **stealth addresses** — every output gets a one-time key on
+chain, for payments you send and ones you receive. To receive, the wallet
+scans the chain with your private view key; each *Receive* address is a fresh
+subaddress, so payers can't link your payments to each other.
 
 ## Where everything runs
 
@@ -41,14 +55,26 @@ in Tor Browser, or host your own copy, if that matters to you.
 
 ## Host it on Codeberg Pages
 
-The live copy above is hosted this way. Codeberg Pages serves the `pages`
-branch of a repository at `https://<user>.codeberg.page/<repo>/`:
+The live copy above is hosted this way. Codeberg Pages (git-pages) serves the
+`pages` branch of a repository at `https://<user>.codeberg.page/<repo>/`:
 
-```bash
-git remote add origin https://codeberg.org/<user>/<repo>.git
-npm install
-npm run deploy        # builds and pushes dist/ to the pages branch
-```
+1. In the repository: *Settings → Webhooks → Add webhook → Forgejo*, target
+   URL `https://<user>.codeberg.page/<repo>/`, branch filter `pages`, trigger
+   on push. (New accounts can't use the old Pages server; without this hook
+   the site answers *400 Bad Request*.)
+2. Build and publish:
+
+   ```bash
+   git remote add origin https://codeberg.org/<user>/<repo>.git
+   npm install
+   npm run deploy        # builds the site and force-pushes it to the pages branch
+   ```
+
+`npm run deploy` also writes a `_headers` file, so Codeberg sends real
+security headers: the page's Content-Security-Policy with `frame-ancestors
+'none'`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, and a
+policy for the wallet engine's worker that allows it **no network access at
+all** (wallet2's requests go through the page's router).
 
 ## Host it on GitHub Pages
 
@@ -90,6 +116,26 @@ the browser itself routes over Tor (it can load monero.fail's `.onion` mirror �
 normal browsers refuse to resolve `.onion` names, so the probe leaks nothing)
 and uses the browser's own Tor connection, with nodes that allow cross-origin
 requests. A `wss://` bridge relay also works there.
+
+## Fast scans over Tor
+
+wallet2 asks its node for block hashes and blocks strictly one request at a
+time, and every round trip over Tor is slow. Its next request is predictable,
+though: it always continues from a block of the previous answer. The scan
+prefetcher (`src/wallet/scanPrefetch.ts`) asks the **same node** for the next
+few batches in parallel while wallet2 is busy, and hands wallet2 the answer
+when it asks. A prefetched answer is used only if it was made for exactly the
+request wallet2 sends (same starting block, same options; the answer itself
+proves the block is on the node's chain); anything else — a reorg, another
+node, an error — just sends wallet2's own request. The node sees the block
+ranges it would see anyway.
+
+Long scans are saved every 2 minutes, so locking, switching wallets or closing
+the tab mid-scan loses little work.
+
+**Lock** closes the wallet at once, even in the middle of a scan: its
+engine's network access is cut, the scan is stopped and saved, and the
+worker holding the keys is terminated.
 
 ## Privacy policy in code
 
@@ -134,13 +180,20 @@ anything but its own origin; all its traffic is handed to the router.
 ## Tests
 
 ```bash
-npm test                     # unit tests: policy, relays, verification, fees, vault, bridge allowlist
+npm test                     # unit tests: policy, relays, verification, fees, vault, bridge, scan prefetcher
 npm run typecheck
-node test/e2e/pages-sim.mjs  # GitHub Pages emulator: https://127.0.0.1:8443/xmr-tor-wallet/ (static files only)
-node test/e2e/tor-check.mjs --browser chrome|firefox --url https://127.0.0.1:8443/xmr-tor-wallet/
-node test/e2e/browser.mjs --browser chrome|firefox --url https://127.0.0.1:8443/xmr-tor-wallet/ \
+node test/e2e/pages-sim.mjs  # GitHub Pages emulator: https://127.0.0.1:8443/monero-web/ (static files only)
+SITE_DIR=… node test/e2e/pages-sim.mjs 8444 /monero-web/ --codeberg   # Codeberg emulator (applies _headers)
+U=https://127.0.0.1:8443/monero-web/
+node test/e2e/tor-check.mjs --browser chrome|firefox --url $U
+node test/e2e/csp-check.mjs --browser chrome|firefox --url $U        # wallet engine under the site's CSP
+node test/e2e/browser.mjs --browser chrome|firefox --url $U \
   --wallet B --send-to A --amount 0.001          # restore, sync and send in a real browser
+node test/e2e/browser.mjs --url $U --wallet B --lock-during-sync      # lock in the middle of a scan
+node test/e2e/wallets.mjs --browser chrome|firefox --url $U           # two wallets, switching, themes
+node test/e2e/scan-bench.mjs --url $U --wallet B --node <onion> --prefetch on|off   # scan time
 node test/e2e/browser.mjs --browser firefox --tor-browser-sim --create mainnet ...   # Tor Browser mode
+node test/manual/prefetch-trace.ts <node> mainnet:3000   # wallet2's requests vs. the prefetcher
 RELAY=direct node test/integration/stagenet-wallet.ts A    # wallet2 + Tor from Node
 ```
 
@@ -151,8 +204,9 @@ inflating fees) and helpers.
 ## Notes
 
 - The first sync of a **stagenet** wallet downloads ~1.7M block hashes from the
-  last stagenet checkpoint (wallet2 behavior): several minutes over Tor.
-  Mainnet has recent checkpoints and syncs new wallets quickly.
+  last stagenet checkpoint (wallet2 behavior); the prefetcher fetches them in
+  parallel, but it still takes a few minutes over Tor. Mainnet has recent
+  checkpoints, so new wallets start scanning almost at once.
 - The page must be a secure context (https, `http://localhost`, or `.onion`).
 - The default relay is a public tor-js gateway its operators describe as a
   demo; for anything serious add more relays (your own bridge, or relays.json).

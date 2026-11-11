@@ -3,8 +3,12 @@ import { render } from 'preact';
 import { Controller } from '../app/controller.ts';
 import { Toasts, useStore } from './common.tsx';
 import { CreateWallet, RestoreWallet, Unlock, Welcome } from './onboarding.tsx';
+import { applyTheme, watchSystemTheme } from './theme.ts';
 import { WalletHome } from './wallet.tsx';
 import './styles.css';
+
+applyTheme();
+watchSystemTheme();
 
 function App(props: { c: Controller }) {
   const s = useStore(props.c.store);
@@ -24,6 +28,13 @@ function App(props: { c: Controller }) {
       break;
     case 'unlock':
       screen = <Unlock c={props.c} />;
+      break;
+    case 'opening':
+      screen = (
+        <div class="center-card" data-testid="opening">
+          <div class="opening"><span class="spinner" aria-hidden="true" /><span>Opening {s.opening}…</span></div>
+        </div>
+      );
       break;
     case 'wallet':
       screen = <WalletHome c={props.c} />;

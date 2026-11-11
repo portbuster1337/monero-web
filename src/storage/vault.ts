@@ -56,6 +56,31 @@ async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBReq
   }
 }
 
+/** Read-modify-write one record in a single transaction (no lost updates). */
+async function update(id: string, fn: (rec: VaultRecord) => VaultRecord): Promise<void> {
+  const d = await db();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const t = d.transaction(STORE, 'readwrite');
+      const s = t.objectStore(STORE);
+      let missing = false;
+      const get = s.get(id) as IDBRequest<VaultRecord | undefined>;
+      get.onsuccess = () => {
+        if (!get.result) {
+          missing = true;
+          return;
+        }
+        s.put(fn(get.result));
+      };
+      t.oncomplete = () => (missing ? reject(new Error('Wallet not found')) : resolve());
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  } finally {
+    d.close();
+  }
+}
+
 function pack(p: VaultPayload): Uint8Array {
   const addr = new TextEncoder().encode(p.primaryAddress);
   const out = new Uint8Array(12 + p.keys.length + p.cache.length + addr.length);
@@ -137,21 +162,22 @@ export class Vault {
 
   /** Re-encrypt and store updated wallet data with the session key. */
   static async save(id: string, key: CryptoKey, payload: VaultPayload): Promise<void> {
-    const rec = await tx<VaultRecord | undefined>('readonly', (s) => s.get(id) as IDBRequest<VaultRecord | undefined>);
-    if (!rec) throw new Error('Wallet not found');
     const { iv, data } = await seal(key, payload, id);
-    await tx('readwrite', (s) => s.put({ ...rec, iv, data, updatedAt: Date.now() }));
+    await update(id, (rec) => ({ ...rec, iv, data, updatedAt: Date.now() }));
   }
 
   /** Replace the password (re-derives the key with a fresh salt). */
   static async rekey(id: string, newPassword: string, payload: VaultPayload): Promise<CryptoKey> {
-    const rec = await tx<VaultRecord | undefined>('readonly', (s) => s.get(id) as IDBRequest<VaultRecord | undefined>);
-    if (!rec) throw new Error('Wallet not found');
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const key = await deriveKey(newPassword, salt);
     const { iv, data } = await seal(key, payload, id);
-    await tx('readwrite', (s) => s.put({ ...rec, kdf: { ...rec.kdf, salt, iterations: ITERATIONS }, iv, data, updatedAt: Date.now() }));
+    await update(id, (rec) => ({ ...rec, kdf: { ...rec.kdf, salt, iterations: ITERATIONS }, iv, data, updatedAt: Date.now() }));
     return key;
+  }
+
+  /** The name is not secret (it is shown before unlocking) and not part of the sealed data. */
+  static async rename(id: string, name: string): Promise<void> {
+    await update(id, (rec) => ({ ...rec, name }));
   }
 
   static async remove(id: string): Promise<void> {

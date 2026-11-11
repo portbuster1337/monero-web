@@ -5,6 +5,7 @@ import { parseNodeUrl, shortHost } from '../net/addr.ts';
 import { parseRelayList } from '../net/relays.ts';
 import { NETWORKS } from '../monero/networks.ts';
 import { ErrorText, Field, Modal, toast, useAction, useStore } from './common.tsx';
+import { ThemePicker } from './wallets.tsx';
 
 function Status(props: { c: Controller }) {
   const s = useStore(props.c.store);
@@ -178,12 +179,18 @@ function Connection(props: { c: Controller }) {
 
 function WalletSection(props: { c: Controller }) {
   const s = useStore(props.c.store);
-  const [mode, setMode] = useState<'none' | 'seed' | 'password' | 'delete'>('none');
+  const [mode, setMode] = useState<'none' | 'seed' | 'password' | 'delete' | 'rename'>('none');
   const [pw, setPw] = useState('');
   const [pw2, setPw2] = useState('');
+  const [name, setName] = useState(s.meta?.name ?? '');
   const [seed, setSeed] = useState<string | null>(null);
   const act = useAction(async () => {
     if (mode === 'seed') setSeed(await props.c.revealSeed(pw));
+    if (mode === 'rename') {
+      await props.c.renameWallet(s.meta!.id, name);
+      toast('Wallet renamed', 'ok');
+      setMode('none');
+    }
     if (mode === 'password') {
       if (pw2.length < 8) throw new Error('Use a new password with at least 8 characters');
       await props.c.changePassword(pw, pw2);
@@ -201,10 +208,20 @@ function WalletSection(props: { c: Controller }) {
     <div>
       <div class="row wrap">
         <button class="btn btn-secondary" onClick={() => { setMode('seed'); setSeed(null); }}>Show seed</button>
+        <button class="btn btn-secondary" onClick={() => { setMode('rename'); setName(s.meta?.name ?? ''); }}>Rename</button>
         <button class="btn btn-secondary" onClick={() => setMode('password')}>Change password</button>
         <button class="btn btn-danger" onClick={() => setMode('delete')}>Remove wallet</button>
       </div>
-      {mode !== 'none' && !seed && (
+      {mode === 'rename' && (
+        <form class="inline-form" onSubmit={(e) => {
+          e.preventDefault();
+          void act.run();
+        }}>
+          <input value={name} maxLength={60} aria-label="Wallet name" onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+          <button class="btn btn-primary" disabled={act.busy || !name.trim()}>Save name</button>
+        </form>
+      )}
+      {mode !== 'none' && mode !== 'rename' && !seed && (
         <form class="inline-form" onSubmit={(e) => {
           e.preventDefault();
           void act.run();
@@ -227,7 +244,7 @@ function WalletSection(props: { c: Controller }) {
 }
 
 export function Settings(props: { c: Controller; onClose: () => void }) {
-  const [tab, setTab] = useState<'connection' | 'activity' | 'wallet'>('connection');
+  const [tab, setTab] = useState<'connection' | 'activity' | 'wallet' | 'appearance'>('connection');
   return (
     <Modal title="Settings" onClose={props.onClose} wide>
       <Status c={props.c} />
@@ -235,6 +252,7 @@ export function Settings(props: { c: Controller; onClose: () => void }) {
         <button role="tab" class={tab === 'connection' ? 'active' : ''} onClick={() => setTab('connection')}>Connection</button>
         <button role="tab" class={tab === 'activity' ? 'active' : ''} onClick={() => setTab('activity')}>Network activity</button>
         <button role="tab" class={tab === 'wallet' ? 'active' : ''} onClick={() => setTab('wallet')}>Wallet</button>
+        <button role="tab" class={tab === 'appearance' ? 'active' : ''} onClick={() => setTab('appearance')}>Appearance</button>
       </div>
       {tab === 'connection' && <Connection c={props.c} />}
       {tab === 'activity' && (
@@ -244,6 +262,12 @@ export function Settings(props: { c: Controller; onClose: () => void }) {
         </div>
       )}
       {tab === 'wallet' && <WalletSection c={props.c} />}
+      {tab === 'appearance' && (
+        <div>
+          <h3>Theme</h3>
+          <ThemePicker />
+        </div>
+      )}
     </Modal>
   );
 }

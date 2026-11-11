@@ -6,6 +6,7 @@ import { shortHost } from '../net/addr.ts';
 import type { TxView } from '../wallet/wallet.ts';
 import { CopyButton, ErrorText, Field, Modal, shortAddr, timeAgo, toast, useAction, useStore } from './common.tsx';
 import { Settings } from './settings.tsx';
+import { WalletSwitcher } from './wallets.tsx';
 
 export function ConnectionPill(props: { c: Controller; onClick: () => void }) {
   const s = useStore(props.c.store);
@@ -199,14 +200,17 @@ function Send(props: { c: Controller; onClose: () => void }) {
 
 export function WalletHome(props: { c: Controller }) {
   const s = useStore(props.c.store);
-  const [panel, setPanel] = useState<'send' | 'receive' | 'settings' | null>(null);
+  const [panel, setPanel] = useState<'send' | 'receive' | 'settings' | 'wallets' | null>(null);
   // sending needs an up-to-date view of our outputs: wait for one full sync
   const canSend = s.conn.status === 'connected' && !!s.sync.lastAt;
   return (
     <div class="wallet">
       <header class="topbar">
         <div class="title">
-          <span class="wallet-title">{s.meta?.name}</span>
+          <button class="wallet-switch" title="Switch wallet" data-testid="wallet-switch" onClick={() => setPanel('wallets')}>
+            <span class="wallet-title">{s.meta?.name}</span>
+            <span class="chevron" aria-hidden="true">▾</span>
+          </button>
           {s.meta && s.meta.network !== 'mainnet' && <span class="badge">{s.meta.network}</span>}
         </div>
         <div class="top-actions">
@@ -247,6 +251,7 @@ export function WalletHome(props: { c: Controller }) {
       {panel === 'send' && <Send c={props.c} onClose={() => setPanel(null)} />}
       {panel === 'receive' && <Receive c={props.c} onClose={() => setPanel(null)} />}
       {panel === 'settings' && <Settings c={props.c} onClose={() => setPanel(null)} />}
+      {panel === 'wallets' && <WalletSwitcher c={props.c} onClose={() => setPanel(null)} />}
     </div>
   );
 }

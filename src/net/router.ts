@@ -62,6 +62,8 @@ export interface ActivityEntry {
   purpose?: string;
   status?: number;
   ms?: number;
+  /** response size */
+  bytes?: number;
   error?: string;
 }
 
@@ -266,7 +268,7 @@ export class NetRouter {
           res = await this.#send(route.via, { ...req, headers: { ...req.headers, Authorization: auth } }, addr.host, addr.port);
         }
       }
-      this.#log({ ...base, status: res.status, ms: Date.now() - started });
+      this.#log({ ...base, status: res.status, ms: Date.now() - started, bytes: res.body.length });
       return { ...res, via: route.via };
     } catch (e) {
       this.#log({ ...base, ms: Date.now() - started, error: (e as Error).message });

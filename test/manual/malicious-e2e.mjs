@@ -33,7 +33,7 @@ const waitFor = async (pred, what, ms) => {
   }
 };
 try {
-  await page.goto(process.env.XTW_URL || 'https://127.0.0.1:8443/xmr-tor-wallet/', { waitUntil: 'domcontentloaded' });
+  await page.goto(process.env.XTW_URL || 'https://127.0.0.1:8443/monero-web/', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__xtw && window.__xtw.state.phase === 'unlock');
   await page.type('input[type="password"]', 'e2e-password-123');
   await page.keyboard.press('Enter');

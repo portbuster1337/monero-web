@@ -1,5 +1,5 @@
 {
-  "name": "xmr-tor-wallet",
+  "name": "monero-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -35,7 +35,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://codeberg.org/portbuster/xmr-tor-wallet.git"
+    "url": "https://codeberg.org/portbuster/monero-web.git"
   },
-  "homepage": "https://portbuster.codeberg.page/xmr-tor-wallet/"
+  "homepage": "https://portbuster.codeberg.page/monero-web/"
 }

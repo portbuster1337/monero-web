@@ -1,4 +1,5 @@
 import { defineConfig, type Plugin } from 'vite';
+import process from 'node:process';
 
 // The wallet is a static site: every action (Tor, scanning, signing,
 // verification) runs in the browser. Any static host works — GitHub Pages,
@@ -33,12 +34,49 @@ function cspMeta(): Plugin {
   };
 }
 
+// The wallet engine runs in a worker, which gets its own policy from its
+// response headers (a page's <meta> policy doesn't reach workers). It needs no
+// network at all: wallet2's requests are handed to the page's router.
+const WORKER_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' data:";
+
+/**
+ * For hosts that read a Netlify-style `_headers` file (Codeberg Pages): real
+ * security headers, including the ones a <meta> tag can't set. Built only
+ * when PAGES_BASE is set to the site's path, e.g. PAGES_BASE=/monero-web/.
+ */
+function pagesHeaders(): Plugin {
+  return {
+    name: 'xtw-pages-headers',
+    apply: 'build',
+    generateBundle() {
+      const raw = process.env.PAGES_BASE;
+      if (!raw) return;
+      const base = `/${raw.replace(/^\/+|\/+$/g, '')}/`.replace('//', '/');
+      const page = [
+        `  Content-Security-Policy: ${CSP}; frame-ancestors 'none'`,
+        '  X-Frame-Options: DENY',
+        '  Referrer-Policy: no-referrer',
+        '  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), interest-cohort=()',
+      ];
+      const worker = [`  Content-Security-Policy: ${WORKER_CSP}`, '  Referrer-Policy: no-referrer'];
+      const source = [
+        '# Security headers (git-pages / Codeberg Pages). The first matching rule applies.',
+        `${base}wallet.worker.js`, ...worker,
+        `${base}vendor/*`, ...worker,
+        `${base}*`, ...page,
+        '',
+      ].join('\n');
+      this.emitFile({ type: 'asset', fileName: '_headers', source });
+    },
+  };
+}
+
 // GitHub Pages runs Jekyll, which drops files whose names start with "_".
 const noUnderscore = (name: string) => name.replace(/^_+/, '');
 
 export default defineConfig({
   base: './',
-  plugins: [cspMeta()],
+  plugins: [cspMeta(), pagesHeaders()],
   esbuild: { jsx: 'automatic', jsxImportSource: 'preact' },
   build: {
     target: 'es2022',

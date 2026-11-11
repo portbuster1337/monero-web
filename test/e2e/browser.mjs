@@ -155,6 +155,29 @@ try {
   s = await waitFor((x) => x.conn === 'connected', 'node connection', 10 * 60_000);
   log('connected:', s.node, 'verify:', JSON.stringify(s.verify));
   await screenshot(page, 'connected');
+  if (args['lock-during-sync']) {
+    // Lock while the blockchain scan is running: the wallet must close right
+    // away and stop making requests.
+    s = await waitFor((x) => x.sync.state === 'syncing' && x.sync.percent > 3 && x.sync.percent < 90, 'scan in progress', 10 * 60_000, 1000);
+    const walletReqs = () => page.evaluate(() => window.__xtw.activity.filter((a) => (a.purpose || '').startsWith('wallet ')).length);
+    const before = await walletReqs();
+    log(`scanning at ${s.sync.percent.toFixed(1)}% (${s.sync.height}/${s.sync.target}); clicking Lock`);
+    const tLock = Date.now();
+    await page.click('[aria-label="Lock"]');
+    const locked = await waitFor((x) => x.phase === 'unlock', 'unlock screen after Lock', 5 * 60_000, 250).then(() => true, () => false);
+    const lockMs = Date.now() - tLock;
+    log(locked ? `LOCKED: unlock screen shown ${lockMs} ms after clicking Lock` : `LOCK FAILED: still not locked after ${lockMs} ms`);
+    await screenshot(page, 'after-lock');
+    await new Promise((r) => setTimeout(r, 20_000));
+    const afterLock = (await walletReqs()) - before;
+    const late = await page.evaluate((t) => window.__xtw.activity.filter((a) => (a.purpose || '').startsWith('wallet ') && a.at > t).map((a) => `${a.path} ${a.status ?? a.error ?? ''}`), tLock + Math.max(lockMs, 0) + 2000);
+    log(`wallet requests started after the lock (+2s grace): ${late.length}${late.length ? ' ' + JSON.stringify(late.slice(0, 5)) : ''}; total since click: ${afterLock}`);
+    s = await state();
+    log('state after lock:', JSON.stringify({ phase: s.phase, balance: s.balance, txs: s.txs, sync: s.sync.state }));
+    if (!locked || late.length) process.exitCode = 1;
+    await browser.close();
+    process.exit();
+  }
   s = await waitFor((x) => x.sync.state === 'synced', 'sync');
   log('synced at', s.sync.height, 'balance', s.balance, 'unlocked', s.unlocked, 'txs', s.txs);
   await screenshot(page, 'synced');
