@@ -14,7 +14,7 @@ function Status(props: { c: Controller }) {
   return (
     <dl class="status" data-testid="status">
       <dt>Tor</dt>
-      <dd>{tor.message}{tor.state === 'ready' ? torTime : ''}{tor.via ? ` via ${tor.via}` : ''}{tor.error ? ` — ${tor.error}` : ''}</dd>
+      <dd>{tor.message}{tor.state === 'ready' ? torTime : ''}{tor.via && tor.via !== 'browser' ? ` via ${tor.via}` : ''}{tor.error ? ` — ${tor.error}` : ''}</dd>
       <dt>Node</dt>
       <dd>
         {node ? (
@@ -100,6 +100,7 @@ function Connection(props: { c: Controller }) {
       void save.run();
     }}>
       <h3>Tor relays</h3>
+      {props.c.browserTor && <p class="note">This browser already sends everything over Tor, so the wallet uses that connection directly. The relays below are used in other browsers.</p>}
       <p class="muted small">Tor runs inside this page. Browsers can't reach the Tor network directly, so a relay forwards the page's encrypted Tor traffic to it. A relay can't see what you do or which node you use — only your IP address, like any Tor entry point.</p>
       <div class="choice">
         <label class="radio">

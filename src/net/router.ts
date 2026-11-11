@@ -137,7 +137,7 @@ export class NetRouter {
   }
 
   get torStatus(): TorStatus {
-    if (this.#settings.browserTor) return { state: 'ready', message: "Using this browser's own Tor connection", via: 'this browser (Tor Browser)' };
+    if (this.#settings.browserTor) return { state: 'ready', message: "Using this browser's own Tor connection (Tor Browser)", via: 'browser' };
     return this.#tor?.status ?? { state: 'idle', message: 'Tor not started' };
   }
 
