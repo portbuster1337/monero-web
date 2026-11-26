@@ -1,7 +1,6 @@
 # Monero Tor Wallet
 
-**Use it: <https://portbuster.codeberg.page/monero-web/>** · source:
-<https://codeberg.org/portbuster/monero-web>
+**Use it: <https://portbuster1337.github.io/monero-web/>** (also on Codeberg: <https://portbuster.codeberg.page/monero-web/>) · source: <https://github.com/portbuster1337/monero-web>
 
 A privacy-focused Monero wallet that runs **entirely in your browser** and
 only talks to the Monero network **through Tor**. It's a static website: host
