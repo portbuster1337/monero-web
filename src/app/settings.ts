@@ -30,7 +30,7 @@ const KEY = 'xtw-settings-v2';
  * Sites hosting the wallet can list their own in relays.json.
  */
 export const BUILTIN_RELAYS = [
-  '152.236.3.22:12298:uEiCH0VdbhryzJcMtCfB0vLA4sOvHdQ4hq5w7CopcwU59bQ', // tor-js public gateway
+  '142.93.128.183:12298:uEiCH0VdbhryzJcMtCfB0vLA4sOvHdQ4hq5w7CopcwU59bQ', // tor-js public gateway
 ];
 
 /** Relays published by the site the wallet is served from (./relays.json), if any. */
